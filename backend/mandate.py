@@ -17,6 +17,7 @@ Design decisions:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 
@@ -45,18 +46,20 @@ class Mandate:
         before the Executor may proceed.
         Example: {"submit_cancellation", "submit_form"}
 
-    data_sharing_restrictions : dict[str, Any]
-        Fine-grained data-sharing policy.
+    data_sharing_restrictions : MappingProxyType[str, Any]
+        Fine-grained data-sharing policy, read-only after creation.
         Example: {"block_analytics": True, "block_advertising": True}
         Defaults to blocking everything if empty — this is the safe default.
+        Stored as MappingProxyType so external code cannot mutate it after the
+        Mandate is created (consistent with the immutability of the action sets).
     """
 
     goal: str
     allowed_actions: frozenset[str]
     forbidden_actions: frozenset[str]
     approval_required_actions: frozenset[str]
-    data_sharing_restrictions: dict[str, Any] = field(
-        default_factory=dict, compare=False, hash=False
+    data_sharing_restrictions: MappingProxyType = field(
+        default_factory=lambda: MappingProxyType({}), compare=False, hash=False
     )
 
 
@@ -97,7 +100,9 @@ def create_mandate(data: dict[str, Any]) -> Mandate:
         allowed_actions=frozenset(data.get("allowed_actions", [])),
         forbidden_actions=frozenset(data.get("forbidden_actions", [])),
         approval_required_actions=frozenset(data.get("approval_required_actions", [])),
-        data_sharing_restrictions=dict(data.get("data_sharing_restrictions", {})),
+        data_sharing_restrictions=MappingProxyType(
+            dict(data.get("data_sharing_restrictions", {}))
+        ),
     )
 
 

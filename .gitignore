@@ -1,5 +1,25 @@
-
-.venv/
+# Python
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Environment secrets
+.env
+
+# Databases
 *.db
+*.db-wal
+*.db-shm
+*.sqlite3
+
+# Generated evidence and exports
+evidence/
+exports/
+
+# Frontend
 node_modules/
+frontend/.vite/
+frontend/node_modules/
+frontend/dist/
