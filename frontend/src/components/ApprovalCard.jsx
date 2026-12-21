@@ -34,14 +34,14 @@ export default function ApprovalCard({ pending, busy, onApprove, onDeny }) {
       <div className="flex items-start justify-between gap-4 border-b border-amberwarn/40 pb-3">
         <div>
           <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-amberwarn">
-            02 / Execution Paused — Exact Stored Decision
+            02 / Execution Paused — Your Approval Required
           </div>
           <h2 className="text-base font-semibold tracking-tight text-warmwhite mt-1">
-            Approval Required
+            Approve or Deny This Action
           </h2>
         </div>
         <span className="veto-tag border-amberwarn text-amberwarn bg-amberwarn/10">
-          {pending.verdict}
+          Needs Approval
         </span>
       </div>
 

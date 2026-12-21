@@ -5,6 +5,8 @@ import {
   denyDecision,
   downloadEvidence,
   fetchWorkflows,
+  getMockSiteState,
+  resetMockSiteState,
   runSession,
   verifyChain,
 } from './api';
@@ -31,10 +33,48 @@ function statusBadgeClass(status) {
   }
 }
 
+function cloneMandate(m) {
+  if (!m) return null;
+  return {
+    goal: m.goal || '',
+    allowed_actions: Array.isArray(m.allowed_actions) ? [...m.allowed_actions] : [],
+    forbidden_actions: Array.isArray(m.forbidden_actions) ? [...m.forbidden_actions] : [],
+    approval_required_actions: Array.isArray(m.approval_required_actions)
+      ? [...m.approval_required_actions]
+      : [],
+    data_sharing_restrictions: m.data_sharing_restrictions
+      ? { ...m.data_sharing_restrictions }
+      : {},
+  };
+}
+
+function statusLabelText(status) {
+  switch (status) {
+    case 'verified':
+      return 'Verified';
+    case 'awaiting_approval':
+      return 'Needs Approval';
+    case 'denied':
+      return 'Denied by User';
+    case 'verification_failed':
+      return 'Verification Failed';
+    case 'halted':
+      return 'Stopped';
+    case 'running':
+      return 'Running';
+    case 'error':
+      return 'Error';
+    default:
+      return 'Ready';
+  }
+}
+
 export default function App() {
   const [workflows, setWorkflows] = useState([]);
   const [selectedSite, setSelectedSite] = useState('streamly');
   const [selectedMode, setSelectedMode] = useState('granular');
+  const [draftMandate, setDraftMandate] = useState(null);
+  const [mockStates, setMockStates] = useState({});
 
   const [sessionId, setSessionId] = useState('');
   const [sessionToken, setSessionToken] = useState('');
@@ -43,6 +83,30 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  async function refreshAllMockStates(siteList = ['streamly', 'cookienest', 'flyclaim']) {
+    try {
+      const entries = await Promise.all(
+        siteList.map(async (site) => {
+          try {
+            const res = await getMockSiteState(site);
+            return [site, res.state];
+          } catch {
+            return [site, undefined];
+          }
+        })
+      );
+      setMockStates((prev) => {
+        const next = { ...prev };
+        for (const [site, st] of entries) {
+          if (st !== undefined) next[site] = st;
+        }
+        return next;
+      });
+    } catch {
+      // ignore non-fatal mock state poll errors
+    }
+  }
+
   useEffect(() => {
     let mounted = true;
     fetchWorkflows()
@@ -50,6 +114,11 @@ export default function App() {
         if (!mounted) return;
         const list = Array.isArray(data?.workflows) ? data.workflows : [];
         setWorkflows(list);
+        const initial = list.find((w) => w.site === selectedSite) || list[0];
+        if (initial?.default_mandate) {
+          setDraftMandate(cloneMandate(initial.default_mandate));
+        }
+        refreshAllMockStates(list.map((w) => w.site));
       })
       .catch((err) => {
         if (!mounted) return;
@@ -60,15 +129,41 @@ export default function App() {
     };
   }, []);
 
+  function handleSelectSite(site) {
+    setSelectedSite(site);
+    const wf = workflows.find((w) => w.site === site);
+    if (wf?.default_mandate) {
+      setDraftMandate(cloneMandate(wf.default_mandate));
+    }
+  }
+
+  function handleResetMandateDefaults() {
+    const wf = workflows.find((w) => w.site === selectedSite);
+    if (wf?.default_mandate) {
+      setDraftMandate(cloneMandate(wf.default_mandate));
+    }
+  }
+
+  async function handleResetMockSite(site) {
+    setError('');
+    try {
+      const res = await resetMockSiteState(site);
+      setMockStates((prev) => ({ ...prev, [site]: res.state }));
+    } catch (err) {
+      setError(`Could not reset ${site} demo state: ${err.message}`);
+    }
+  }
+
   async function handleStartSession() {
     setError('');
     setBusy(true);
     try {
       const wf = workflows.find((w) => w.site === selectedSite);
+      const mandateToSend = draftMandate || wf?.default_mandate || undefined;
       const created = await createSession({
         site: selectedSite,
         mode: selectedSite === 'cookienest' ? selectedMode : 'granular',
-        mandate: wf?.default_mandate || undefined,
+        mandate: mandateToSend,
       });
       setSessionId(created.session_id);
       setSessionToken(created.session_token);
@@ -76,6 +171,7 @@ export default function App() {
 
       const progressed = await runSession(created.session_id, created.session_token);
       setSessionData(progressed);
+      refreshAllMockStates([selectedSite]);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -90,6 +186,7 @@ export default function App() {
     try {
       const updated = await approveDecision(sessionId, sessionToken, decisionId);
       setSessionData(updated);
+      refreshAllMockStates([updated?.session?.site || selectedSite]);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -173,15 +270,18 @@ export default function App() {
             </div>
             <div className="h-3 w-px bg-slateborder" aria-hidden="true" />
             <span className={`veto-tag ${statusBadgeClass(workflowStatus)}`}>
-              {workflowStatus}
+              {statusLabelText(workflowStatus)}
             </span>
           </div>
         </div>
 
-        {/* Session telemetry bar */}
+        {/* Plain-language orientation + Session telemetry bar */}
         <div className="border-t border-slateborder bg-obsidian">
-          <div className="max-w-[1440px] mx-auto px-5 py-2 flex flex-wrap items-center justify-between gap-3 font-mono text-[10px] text-mutedtext">
-            <div className="flex flex-wrap items-center gap-4">
+          <div className="max-w-[1440px] mx-auto px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-[11px] text-neutraltext">
+            <span>
+              VETO acts on websites within your rules — automatically blocking dark patterns and pausing for your approval before consequential actions.
+            </span>
+            <div className="flex flex-wrap items-center gap-4 font-mono text-[10px] text-mutedtext">
               <span>
                 SESSION:{' '}
                 <strong className="text-neutraltext font-normal">
@@ -189,7 +289,7 @@ export default function App() {
                 </strong>
               </span>
               <span>
-                CHAIN:{' '}
+                AUDIT CHAIN:{' '}
                 <strong
                   className={
                     chainValid === true
@@ -202,9 +302,6 @@ export default function App() {
                   {chainValid === true ? 'INTACT' : chainValid === false ? 'TAMPERED' : 'IDLE'}
                 </strong>
               </span>
-            </div>
-            <div className="truncate max-w-xl">
-              URL: <span className="text-neutraltext">{session?.current_url || '—'}</span>
             </div>
           </div>
         </div>
@@ -234,9 +331,14 @@ export default function App() {
             <MandateCard
               workflows={workflows}
               selectedSite={selectedSite}
-              onSelectSite={setSelectedSite}
+              onSelectSite={handleSelectSite}
               selectedMode={selectedMode}
               onSelectMode={setSelectedMode}
+              draftMandate={draftMandate}
+              onChangeMandate={setDraftMandate}
+              onResetMandateDefaults={handleResetMandateDefaults}
+              mockStates={mockStates}
+              onResetMockSite={handleResetMockSite}
               sessionData={sessionData}
               busy={busy}
               onStartSession={handleStartSession}
@@ -258,6 +360,8 @@ export default function App() {
             <EvidencePanel
               sessionId={sessionId}
               sessionToken={sessionToken}
+              sessionStatus={workflowStatus}
+              events={sessionData?.events || []}
               detections={sessionData?.detections || []}
               verification={sessionData?.verification || null}
               chainIntegrity={sessionData?.chain_integrity || null}

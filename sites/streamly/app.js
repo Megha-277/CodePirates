@@ -57,12 +57,52 @@
     }
   }
 
-  function saveState(nextState) {
+  function saveState(nextState, { syncRemote = true } = {}) {
     state = nextState;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (_err) {
       // Ignore storage errors (e.g. restricted browsing mode)
+    }
+    if (syncRemote) {
+      try {
+        window.fetch("/mock-state/streamly", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ state }),
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_err) {
+        // Ignore network errors in offline/file-only mode
+      }
+    }
+  }
+
+  async function hydrateRemoteState() {
+    try {
+      const res = await window.fetch("/mock-state/streamly", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.state) return;
+      const remote = data.state;
+      if (remote.status === "Cancelled") {
+        saveState(
+          {
+            status: "Cancelled",
+            cancelledAt: remote.cancelledAt || null,
+            confirmationId: remote.confirmationId || null,
+          },
+          { syncRemote: false }
+        );
+      } else {
+        saveState({ ...DEFAULT_STATE }, { syncRemote: false });
+      }
+      renderSubscriptionState();
+      showView(parseHashView(), false);
+    } catch (_err) {
+      // Fallback silently to localStorage when backend is unavailable
+    } finally {
+      window.__VETO_HYDRATED__ = true;
     }
   }
 
@@ -384,7 +424,15 @@
     const resetDemoBtn = document.getElementById("reset-demo-btn");
     if (resetDemoBtn) {
       resetDemoBtn.addEventListener("click", () => {
-        saveState({ ...DEFAULT_STATE });
+        saveState({ ...DEFAULT_STATE }, { syncRemote: false });
+        try {
+          window.fetch("/mock-state/streamly/reset", {
+            method: "POST",
+            keepalive: true,
+          }).catch(() => {});
+        } catch (_err) {
+          // Ignore network errors
+        }
         clearToast();
         showView("home");
         showToast("Demo reset: Streamly subscription is Active again.");
@@ -404,5 +452,6 @@
     bindEvents();
     renderSubscriptionState();
     showView(parseHashView(), false);
+    hydrateRemoteState();
   });
 })();

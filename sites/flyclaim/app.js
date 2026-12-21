@@ -36,21 +36,63 @@
     }
   }
 
-  function saveState(record) {
+  function saveState(record, { syncRemote = true } = {}) {
     submittedState = record;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(record));
     } catch (_err) {
       // Ignore storage errors in restricted browsing modes
     }
+    if (syncRemote) {
+      try {
+        window.fetch("/mock-state/flyclaim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ state: record }),
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_err) {
+        // Ignore network errors
+      }
+    }
   }
 
-  function clearState() {
+  function clearState({ syncRemote = true } = {}) {
     submittedState = null;
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch (_err) {
       // Ignore storage errors
+    }
+    if (syncRemote) {
+      try {
+        window.fetch("/mock-state/flyclaim/reset", {
+          method: "POST",
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_err) {
+        // Ignore network errors
+      }
+    }
+  }
+
+  async function hydrateRemoteState() {
+    try {
+      const res = await window.fetch("/mock-state/flyclaim", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data) return;
+      if (data.state && data.state.status === "submitted" && data.state.enquiry) {
+        saveState(data.state, { syncRemote: false });
+        showConfirmationStep(submittedState);
+      } else if (data.state === null) {
+        clearState({ syncRemote: false });
+        showFormStep();
+      }
+    } catch (_err) {
+      // Fallback silently to localStorage when backend is unavailable
+    } finally {
+      window.__VETO_HYDRATED__ = true;
     }
   }
 
@@ -379,5 +421,6 @@
     } else {
       showFormStep();
     }
+    hydrateRemoteState();
   });
 })();

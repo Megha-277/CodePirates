@@ -15,6 +15,21 @@ const VERDICT_STYLES = {
   CREATED: 'border-slateborder text-neutraltext bg-graphite',
 };
 
+const VERDICT_LABELS = {
+  ALLOW: 'Allowed',
+  EXECUTED: 'Executed',
+  VERIFIED: 'Verified',
+  APPROVED: 'Approved',
+  BLOCK: 'Blocked',
+  DENIED: 'Denied',
+  FAILED: 'Failed',
+  EXECUTION_FAILED: 'Exec Failed',
+  ERROR: 'Error',
+  REQUEST_APPROVAL: 'Needs Approval',
+  DETECTED: 'Dark Pattern',
+  CREATED: 'Created',
+};
+
 function formatTime(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -40,9 +55,9 @@ export default function ActivityLog({ events }) {
     <section className="veto-panel p-5 flex flex-col gap-3" aria-label="Activity Log">
       <div className="flex items-center justify-between border-b border-slateborder pb-3">
         <div>
-          <div className="veto-label">03 / Decision &amp; Execution Stream</div>
+          <div className="veto-label">03 / Step-by-Step History</div>
           <h2 className="text-base font-semibold tracking-tight text-warmwhite mt-1">
-            Activity Log
+            What VETO Did
           </h2>
         </div>
         <span className="font-mono text-[11px] text-mutedtext">
@@ -71,9 +86,11 @@ export default function ActivityLog({ events }) {
                     <span className="font-mono text-[10px] text-mutedtext w-6 shrink-0">
                       #{String(ev.seq).padStart(2, '0')}
                     </span>
-                    <span className={`veto-tag ${badgeClass}`}>{ev.verdict}</span>
+                    <span className={`veto-tag ${badgeClass}`}>
+                      {VERDICT_LABELS[ev.verdict] || ev.verdict}
+                    </span>
                     <span className="font-mono text-xs text-warmwhite truncate">
-                      {ev.action_kind}
+                      {String(ev.action_kind || '').replace(/_/g, ' ')}
                     </span>
                   </div>
                   <div className="flex items-center gap-3 font-mono text-[10px] text-mutedtext shrink-0">

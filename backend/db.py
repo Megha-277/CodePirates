@@ -183,6 +183,12 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 UNIQUE (session_id, pattern_type, selector, page_url),
                 FOREIGN KEY (session_id) REFERENCES sessions (session_id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS mock_site_state (
+                site TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -638,3 +644,71 @@ def get_session_detections(
             (session_id,),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+_DEFAULT_MOCK_SITE_STATES: dict[str, Any] = {
+    "streamly": {"status": "Active", "cancelledAt": None, "confirmationId": None},
+    "cookienest": None,
+    "flyclaim": None,
+}
+
+
+def get_mock_site_state(
+    site: str,
+    *,
+    db_path: Optional[Path] = None,
+) -> Any:
+    """Return persisted mock-site state or the site's initial default state."""
+    if site not in _DEFAULT_MOCK_SITE_STATES:
+        raise ValueError(f"Unsupported mock site '{site}'.")
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT state_json FROM mock_site_state WHERE site = ?",
+            (site,),
+        ).fetchone()
+    if row is None:
+        default_val = _DEFAULT_MOCK_SITE_STATES[site]
+        return dict(default_val) if isinstance(default_val, dict) else default_val
+    return json.loads(row["state_json"])
+
+
+def set_mock_site_state(
+    site: str,
+    state_data: Any,
+    *,
+    db_path: Optional[Path] = None,
+) -> Any:
+    """Persist mock-site state so automation and independent browsers stay in sync."""
+    if site not in _DEFAULT_MOCK_SITE_STATES:
+        raise ValueError(f"Unsupported mock site '{site}'.")
+    init_db(db_path)
+    now = _utc_now_iso()
+    payload = json.dumps(state_data)
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO mock_site_state (site, state_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(site) DO UPDATE SET
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at
+            """,
+            (site, payload, now),
+        )
+    return state_data
+
+
+def reset_mock_site_state(
+    site: str,
+    *,
+    db_path: Optional[Path] = None,
+) -> Any:
+    """Reset a mock site's persisted state back to its initial demo state."""
+    if site not in _DEFAULT_MOCK_SITE_STATES:
+        raise ValueError(f"Unsupported mock site '{site}'.")
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute("DELETE FROM mock_site_state WHERE site = ?", (site,))
+    default_val = _DEFAULT_MOCK_SITE_STATES[site]
+    return dict(default_val) if isinstance(default_val, dict) else default_val
