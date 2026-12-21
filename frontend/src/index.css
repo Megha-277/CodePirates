@@ -2,28 +2,275 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ---------------------------------------------------------------------------
+ * Theme tokens — RGB channels allow Tailwind opacity modifiers (/10, /40, etc.)
+ * to work identically in both themes without duplicating component styles.
+ * --------------------------------------------------------------------------- */
+
+:root,
+[data-theme='veto-dark'] {
+  color-scheme: dark;
+  --color-obsidian: 11 12 14;        /* #0b0c0e — deeper telemetry canvas */
+  --color-charcoal: 18 20 23;        /* #121417 — elevated audit panel */
+  --color-graphite: 26 29 33;        /* #1a1d21 — recessed / hover surface */
+  --color-slateborder: 45 49 56;     /* #2d3138 — crisper hairline border */
+  --color-warmwhite: 245 243 238;    /* #f5f3ee — high-contrast primary text */
+  --color-neutraltext: 188 184 176;  /* #bcb8b0 — readable secondary text */
+  --color-mutedtext: 144 140 132;    /* #908c84 — accessible muted label text */
+  --color-limeaccent: 184 235 76;    /* #b8eb4c — crisp primary accent / allow */
+  --color-accent-hover: 202 245 104; /* #caf568 — primary hover */
+  --color-accent-ink: 11 12 14;      /* #0b0c0e — ink on filled accent */
+  --color-amberwarn: 226 170 64;     /* #e2aa40 — warning / approval gate */
+  --color-amber-ink: 11 12 14;       /* #0b0c0e — ink on filled amber */
+  --color-crimsonblock: 224 96 90;   /* #e0605a — blocked / danger */
+  --color-crimson-ink: 248 246 242;  /* #f8f6f2 — ink on filled crimson */
+  --color-tab-selected: 28 32 36;    /* #1c2024 — active selector surface */
+  --color-panel-shadow: rgba(0, 0, 0, 0.42);
+  --color-panel-highlight: rgba(255, 255, 255, 0.03);
+  --color-body-vignette: rgba(184, 235, 76, 0.04);
+  --color-accent-glow: rgba(184, 235, 76, 0.16);
+  --color-amber-bar: rgba(226, 170, 64, 0.14);
+  --color-backdrop: rgba(6, 7, 9, 0.82);
+  --color-scrollbar-thumb: #3c414a;
+  --color-scrollbar-track: #121417;
+}
+
+[data-theme='paper-ledger'] {
+  color-scheme: light;
+  --color-obsidian: 243 239 230;     /* #f3efe6 — refined warm archival paper */
+  --color-charcoal: 252 251 247;     /* #fcfbf7 — crisp elevated ledger card */
+  --color-graphite: 234 229 218;     /* #eae5da — recessed / hover paper well */
+  --color-slateborder: 204 196 180;  /* #ccc4b4 — consistent warm hairline */
+  --color-warmwhite: 23 22 19;       /* #171613 — deep ink primary text */
+  --color-neutraltext: 63 59 52;     /* #3f3b34 — crisp secondary ink */
+  --color-mutedtext: 96 91 81;       /* #605b51 — accessible muted label ink */
+  --color-limeaccent: 30 92 43;      /* #1e5c2b — authoritative ledger green */
+  --color-accent-hover: 22 72 33;    /* #164821 — darker forest hover */
+  --color-accent-ink: 255 255 255;   /* #ffffff — text on filled green */
+  --color-amberwarn: 154 91 0;       /* #9a5b00 — accessible ledger amber */
+  --color-amber-ink: 255 255 255;    /* #ffffff — text on filled amber */
+  --color-crimsonblock: 161 38 34;   /* #a12622 — deep crimson error/block */
+  --color-crimson-ink: 255 255 255;  /* #ffffff — text on filled crimson */
+  --color-tab-selected: 255 255 255; /* #ffffff — active paper tab surface */
+  --color-panel-shadow: rgba(46, 40, 28, 0.08);
+  --color-panel-highlight: rgba(255, 255, 255, 0.85);
+  --color-body-vignette: rgba(154, 91, 0, 0.035);
+  --color-accent-glow: rgba(30, 92, 43, 0.16);
+  --color-amber-bar: rgba(154, 91, 0, 0.12);
+  --color-backdrop: rgba(23, 22, 19, 0.72);
+  --color-scrollbar-thumb: #bdb4a3;
+  --color-scrollbar-track: #ece7dc;
+}
+
 @layer base {
   html,
   body {
-    background-color: #0d0e0f;
-    color: #f2f0eb;
+    background-color: rgb(var(--color-obsidian));
+    background-image: radial-gradient(
+      900px 420px at 50% -120px,
+      var(--color-body-vignette, transparent),
+      transparent 70%
+    );
+    background-repeat: no-repeat;
+    color: rgb(var(--color-warmwhite));
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overflow-x: hidden;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: #2b2e33 #141618;
+    scrollbar-color: var(--color-scrollbar-thumb) var(--color-scrollbar-track);
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  summary:focus-visible {
+    outline: 2px solid rgb(var(--color-limeaccent));
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled),
+  a[href],
+  summary {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  input:disabled {
+    cursor: not-allowed;
   }
 }
 
+/* ---------------------------------------------------------------------------
+ * Reusable UI Primitives — strict interactive vs. read-only separation
+ * --------------------------------------------------------------------------- */
+
 .veto-panel {
-  @apply bg-charcoal border border-slateborder;
+  @apply bg-charcoal border border-slateborder rounded-[2px];
+  box-shadow:
+    inset 0 1px 0 var(--color-panel-highlight, transparent),
+    0 12px 32px var(--color-panel-shadow, transparent);
+}
+
+.veto-masthead {
+  @apply border-b border-slateborder bg-charcoal sticky top-0 z-20;
+  box-shadow: 0 4px 20px var(--color-panel-shadow, transparent);
+}
+
+.veto-brand-mark {
+  @apply inline-flex items-center justify-center w-7 h-7 border border-limeaccent/60 bg-limeaccent/10 text-limeaccent font-mono text-xs font-bold shrink-0 select-none;
+}
+
+.veto-panel-amber {
+  @apply bg-charcoal border border-amberwarn/80 rounded-[2px];
+  box-shadow:
+    inset 3px 0 0 rgb(var(--color-amberwarn)),
+    inset 0 1px 0 var(--color-amber-bar, transparent),
+    0 14px 36px var(--color-panel-shadow, transparent);
 }
 
 .veto-label {
-  @apply font-mono text-[10px] uppercase tracking-[0.14em] text-mutedtext;
+  @apply font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-mutedtext;
 }
 
+.veto-section-num {
+  @apply inline-flex items-center px-1.5 py-0.5 mr-2 border border-slateborder bg-obsidian font-mono text-[10px] font-semibold tracking-[0.12em] text-limeaccent;
+}
+
+/* Read-only status badges & policy chips: never look clickable */
 .veto-tag {
-  @apply inline-flex items-center px-1.5 py-0.5 border font-mono text-[10px] uppercase tracking-[0.08em];
+  @apply inline-flex items-center px-2 py-0.5 border rounded-[2px] font-mono text-[10px] font-semibold uppercase tracking-[0.08em] leading-tight select-none cursor-default whitespace-nowrap;
+}
+
+/* Primary filled action button */
+.veto-btn-primary {
+  @apply inline-flex items-center justify-center gap-2 px-4 py-2 border border-limeaccent bg-limeaccent text-accentink rounded-[2px] font-mono text-xs font-semibold uppercase tracking-[0.08em] transition-all cursor-pointer whitespace-nowrap;
+  box-shadow: 0 2px 10px var(--color-accent-glow, transparent);
+}
+
+.veto-btn-primary:hover:not(:disabled) {
+  @apply bg-accenthover border-accenthover;
+  box-shadow: 0 4px 14px var(--color-accent-glow, transparent);
+}
+
+.veto-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: 0 1px 6px var(--color-accent-glow, transparent);
+}
+
+.veto-btn-primary:disabled {
+  @apply opacity-40 cursor-not-allowed;
+  box-shadow: none;
+}
+
+/* Secondary outlined/ghost button (subordinate to primary actions) */
+.veto-btn-secondary {
+  @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 border border-slateborder bg-graphite/40 text-neutraltext rounded-[2px] font-mono text-[11px] font-medium uppercase tracking-[0.08em] transition-colors cursor-pointer whitespace-nowrap;
+}
+
+.veto-btn-secondary:hover:not(:disabled) {
+  @apply border-warmwhite/45 text-warmwhite bg-graphite;
+}
+
+.veto-btn-secondary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.veto-btn-secondary:disabled {
+  @apply opacity-40 cursor-not-allowed;
+}
+
+/* Outlined destructive button */
+.veto-btn-danger {
+  @apply inline-flex items-center justify-center gap-2 px-4 py-2 border border-crimsonblock/85 bg-crimsonblock/5 text-crimsonblock rounded-[2px] font-mono text-xs font-semibold uppercase tracking-[0.08em] transition-colors cursor-pointer whitespace-nowrap;
+}
+
+.veto-btn-danger:hover:not(:disabled) {
+  @apply bg-crimsonblock/15 border-crimsonblock;
+}
+
+.veto-btn-danger:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.veto-btn-danger:disabled {
+  @apply opacity-40 cursor-not-allowed;
+}
+
+/* Workflow / Mode selector tab card */
+.veto-tab-card {
+  @apply border border-t-2 border-slateborder bg-obsidian/90 text-neutraltext rounded-[2px] transition-colors flex flex-col justify-between;
+}
+
+.veto-tab-card:hover {
+  @apply border-warmwhite/30 border-t-warmwhite/45 bg-graphite/40;
+}
+
+.veto-tab-card-active {
+  background-color: rgb(var(--color-tab-selected));
+  @apply border-limeaccent/45 border-t-limeaccent text-warmwhite;
+  box-shadow: inset 0 1px 0 var(--color-accent-glow, transparent);
+}
+
+.veto-tab-card-active:hover {
+  background-color: rgb(var(--color-tab-selected));
+  @apply border-limeaccent/55 border-t-limeaccent;
+}
+
+/* Back navigation control */
+.veto-back-nav {
+  @apply inline-flex items-center gap-2 px-3 py-1.5 border border-slateborder bg-charcoal text-warmwhite rounded-[2px] font-mono text-[11px] font-medium uppercase tracking-[0.08em] transition-colors cursor-pointer whitespace-nowrap;
+}
+
+.veto-back-nav:hover:not(:disabled) {
+  @apply border-limeaccent/70 text-limeaccent bg-graphite;
+}
+
+.veto-back-nav:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Compact header theme switcher */
+.veto-theme-switcher {
+  @apply inline-flex items-center border border-slateborder bg-obsidian p-0.5;
+}
+
+.veto-theme-btn {
+  @apply px-2.5 py-1 font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-mutedtext bg-transparent transition-colors cursor-pointer whitespace-nowrap;
+}
+
+.veto-theme-btn:hover {
+  @apply text-warmwhite;
+}
+
+.veto-theme-btn-active {
+  @apply bg-graphite text-warmwhite border border-slateborder;
+}
+
+/* Clickable screenshot thumbnail card */
+.veto-shot-card {
+  @apply w-full text-left border border-slateborder bg-obsidian overflow-hidden rounded-[2px] transition-colors cursor-pointer block;
+}
+
+.veto-shot-card:hover {
+  @apply border-limeaccent/65 bg-graphite/40;
+}
+
+/* Screenshot lightbox modal */
+.veto-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background-color: var(--color-backdrop, rgba(0, 0, 0, 0.82));
+  backdrop-filter: blur(4px);
+}
+
+.veto-lightbox-dialog {
+  @apply w-full max-w-5xl max-h-[92vh] bg-charcoal border border-slateborder rounded-[2px] flex flex-col overflow-hidden;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
 }
