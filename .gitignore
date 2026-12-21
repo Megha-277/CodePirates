@@ -4,3 +4,11 @@ __pycache__/
 .venv/
 venv/
 *.db
+*.db-wal
+*.db-shm
+*.sqlite3
+.env
+evidence/
+exports/
+frontend/node_modules/
+frontend/dist/
