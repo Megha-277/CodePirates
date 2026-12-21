@@ -20,6 +20,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -173,16 +174,21 @@ async def scan_page_async(page: Page) -> list[PageElement]:
     """
     Async wrapper around Member 2's read-only DOM scan script and element
     validator so the exact same Playwright async Page is shared with
-    executor.execute().
+    executor.execute_async().
+
+    Generates one scan_id (UUID) per call and passes it to _build_element()
+    so every element in the scan shares the same scan_id and gets a unique
+    candidate_id, matching detector.scan_page().
     """
     if page is None:
         raise ValueError("page must not be None")
+    scan_id = str(uuid.uuid4())
     raw_elements = await page.evaluate(_SCAN_SCRIPT)
     if not isinstance(raw_elements, list):
         return []
     elements: list[PageElement] = []
     for raw in raw_elements:
-        el = _build_element(raw)
+        el = _build_element(raw, scan_id)
         if el is not None:
             elements.append(el)
     return elements
@@ -298,6 +304,7 @@ class ManagedBrowserSession:
         self.recorded_block_keys: set[tuple[str, str]] = set()
         self.recorded_detection_keys: set[tuple[str, str, str]] = set()
         self.attempted_actions: set[tuple[str, str]] = set()
+        self.active_scan_id: str = ""
 
 
 class BrowserSessionManager:
@@ -378,6 +385,9 @@ class BrowserSessionManager:
     async def close_session(self, session_id: str) -> None:
         managed = self._sessions.pop(session_id, None)
         if managed is not None:
+            if managed.active_scan_id:
+                executor.clear_scan(managed.active_scan_id)
+                managed.active_scan_id = ""
             try:
                 await managed.context.close()
             except Exception:
@@ -450,6 +460,10 @@ async def _scan_and_record_detections(
 ) -> list[PageElement]:
     page = managed.page
     elements = await scan_page_async(page)
+    if managed.active_scan_id:
+        executor.clear_scan(managed.active_scan_id)
+    executor.register_scan(elements)
+    managed.active_scan_id = elements[0].scan_id if elements else ""
     page_url = page.url or ""
 
     # 1. Member 2's dark pattern detector over scanned PageElements
@@ -719,7 +733,7 @@ async def _run_pipeline_until_pause_or_done(
             event_type="decision",
             extra_details={"page_url": page_url, "step": step},
         )
-        exec_result = await executor.execute(next_decision, page)
+        exec_result = await executor.execute_async(next_decision, page)
         await page.wait_for_timeout(120)
         screenshot = await recorder.capture_screenshot_async(
             session_id, f"step{step}_{next_decision.proposal.kind}", page
@@ -1172,7 +1186,12 @@ async def approve_decision(
     site = session["site"] if session else managed.site
 
     async with managed.lock:
-        exec_result = await executor.execute(approved_decision, managed.page)
+        try:
+            exec_result = await executor.execute_async(approved_decision, managed.page)
+        finally:
+            if managed.active_scan_id:
+                executor.clear_scan(managed.active_scan_id)
+                managed.active_scan_id = ""
         await managed.page.wait_for_timeout(150)
         screenshot = await recorder.capture_screenshot_async(
             session_id, "post_approval_execution", managed.page
