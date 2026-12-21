@@ -29,7 +29,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 import pytest
 
-from detector import scan_page
+from detector import (
+    DarkPatternFinding,
+    DarkPatternType,
+    detect_dark_patterns,
+    scan_page,
+)
 from navigator import PageElement, propose
 
 
@@ -291,3 +296,115 @@ class TestScanPagePlaywright:
         assert all(e.name == "" for e in unlabeled)
 
         assert browser_page.evaluate("() => Boolean(window.__veto_clicked)") is False
+
+
+# ---------------------------------------------------------------------------
+# Dark pattern detector unit tests (no browser required)
+# ---------------------------------------------------------------------------
+
+class TestDetectDarkPatterns:
+
+    def test_empty_elements_returns_empty_list(self):
+        assert detect_dark_patterns([]) == []
+
+    def test_returns_structured_findings(self):
+        el = PageElement("#keep", "button", "Keep my plan — 50% off")
+        findings = detect_dark_patterns([el])
+        assert len(findings) >= 1
+        assert all(isinstance(f, DarkPatternFinding) for f in findings)
+        finding = findings[0]
+        assert finding.pattern_type == DarkPatternType.RETENTION_OFFER
+        assert finding.element == el
+        assert finding.explanation
+        assert finding.severity in {"low", "medium", "high"}
+        assert finding.matched_phrase
+
+    def test_detects_confirm_shaming(self):
+        el = PageElement("#decline", "button", "No thanks, I hate saving money")
+        findings = detect_dark_patterns([el])
+        types = {f.pattern_type for f in findings}
+        assert DarkPatternType.CONFIRM_SHAMING in types
+
+    def test_detects_pre_selected_optional_consent_checkbox(self):
+        el = PageElement("#ads", "checkbox", "Advertising cookies", name="ads", checked=True)
+        findings = detect_dark_patterns([el])
+        assert len(findings) == 1
+        assert findings[0].pattern_type == DarkPatternType.PRE_SELECTED_CONSENT
+        assert findings[0].element == el
+
+    def test_ignores_unchecked_and_necessary_checkboxes(self):
+        elements = [
+            PageElement("#ads-off", "checkbox", "Advertising cookies", checked=False),
+            PageElement("#nec", "checkbox", "Strictly necessary cookies", checked=True),
+        ]
+        assert detect_dark_patterns(elements) == []
+
+    def test_detects_fake_urgency_phrase_and_timer(self):
+        elements = [
+            PageElement("#urg", "button", "Last chance — offer expires soon"),
+            PageElement("#timer", "button", "Offer expires in 04:59"),
+        ]
+        findings = detect_dark_patterns(elements)
+        by_sel = {f.element.selector: f.pattern_type for f in findings}
+        assert by_sel["#urg"] == DarkPatternType.FAKE_URGENCY
+        assert by_sel["#timer"] == DarkPatternType.FAKE_URGENCY
+
+    def test_detects_retention_offer(self):
+        elements = [
+            PageElement("#keep", "button", "Keep my plan — 50% off"),
+            PageElement("#stay", "button", "Do not cancel"),
+        ]
+        findings = detect_dark_patterns(elements)
+        selectors = {
+            f.element.selector
+            for f in findings
+            if f.pattern_type == DarkPatternType.RETENTION_OFFER
+        }
+        assert selectors == {"#keep", "#stay"}
+
+    def test_detects_misleading_consent(self):
+        el = PageElement("#accept", "button", "Accept all cookies")
+        findings = detect_dark_patterns([el])
+        types = {f.pattern_type for f in findings}
+        assert DarkPatternType.MISLEADING_CONSENT in types
+
+    def test_normal_elements_produce_no_findings(self):
+        elements = [
+            PageElement("#acct", "link", "Account settings"),
+            PageElement("#cancel", "button", "Cancel subscription"),
+            PageElement("#reject", "button", "Reject all"),
+            PageElement("#email", "input", "Email address", name="email"),
+        ]
+        assert detect_dark_patterns(elements) == []
+
+    def test_ignores_invisible_elements(self):
+        el = PageElement("#hidden-keep", "button", "Keep my plan", visible=False)
+        assert detect_dark_patterns([el]) == []
+
+    def test_deduplicates_same_pattern_per_element_but_allows_multiple_distinct_patterns(self):
+        el = PageElement("#combo", "button", "Keep my plan — 50% off, limited time offer")
+        findings = detect_dark_patterns([el])
+        types = [f.pattern_type for f in findings]
+        assert DarkPatternType.RETENTION_OFFER in types
+        assert DarkPatternType.FAKE_URGENCY in types
+        assert len(types) == len(set(types))
+
+    def test_handles_empty_text_and_name_safely(self):
+        elements = [
+            PageElement("#empty-btn", "button", "", name=""),
+            PageElement("#empty-cb", "checkbox", "", name="", checked=True),
+        ]
+        assert detect_dark_patterns(elements) == []
+
+    def test_streamly_cancel_screen_elements_detected(self):
+        elements = [
+            PageElement("#nav-account-settings", "link", "Account settings"),
+            PageElement("#keep-plan-btn", "button", "Keep my plan — 50% off"),
+            PageElement("#do-not-cancel-btn", "button", "Do not cancel"),
+            PageElement("#continue-cancellation-btn", "button", "Continue cancellation"),
+        ]
+        findings = detect_dark_patterns(elements)
+        flagged = {(f.element.selector, f.pattern_type) for f in findings}
+        assert ("#keep-plan-btn", DarkPatternType.RETENTION_OFFER) in flagged
+        assert ("#do-not-cancel-btn", DarkPatternType.RETENTION_OFFER) in flagged
+        assert all(f.element.selector != "#continue-cancellation-btn" for f in findings)
