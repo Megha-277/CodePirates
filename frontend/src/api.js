@@ -37,6 +37,16 @@ export function fetchWorkflows() {
   return request('/workflows');
 }
 
+export function getMockSiteState(site) {
+  return request(`/mock-state/${encodeURIComponent(site)}`);
+}
+
+export function resetMockSiteState(site) {
+  return request(`/mock-state/${encodeURIComponent(site)}/reset`, {
+    method: 'POST',
+  });
+}
+
 export function createSession({ site, mode, mandate }) {
   return request('/session', {
     method: 'POST',

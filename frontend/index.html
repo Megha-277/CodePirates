@@ -1,11 +1,22 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="veto-dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>VETO — Your call. Every time.</title>
+    <script>
+      (function () {
+        try {
+          var saved = window.localStorage.getItem('veto_dashboard_theme');
+          var theme = saved === 'paper-ledger' ? 'paper-ledger' : 'veto-dark';
+          document.documentElement.setAttribute('data-theme', theme);
+        } catch (_err) {
+          document.documentElement.setAttribute('data-theme', 'veto-dark');
+        }
+      })();
+    </script>
   </head>
-  <body class="bg-[#0d0e0f] text-[#f2f0eb] antialiased">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

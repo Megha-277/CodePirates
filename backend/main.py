@@ -38,7 +38,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from advocate import AdvocateDecision, Verdict, check, check_all
+from advocate import AdvocateDecision, Verdict, _UNCONDITIONALLY_FORBIDDEN, check, check_all
 import db
 from detector import _SCAN_SCRIPT, _build_element, detect_dark_patterns
 import executor
@@ -121,6 +121,52 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def _send_json(self, status_code: int, payload: Any) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path.startswith("/mock-state/"):
+            site = path[len("/mock-state/"):].strip("/")
+            if site not in _ALLOWED_SITES:
+                self._send_json(404, {"detail": f"Unsupported mock site '{site}'."})
+                return
+            state = db.get_mock_site_state(site)
+            self._send_json(200, {"site": site, "state": state})
+            return
+        super().do_GET()
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if not path.startswith("/mock-state/"):
+            self._send_json(404, {"detail": "Not found."})
+            return
+        rest = path[len("/mock-state/"):].strip("/")
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) == 2 and parts[1] == "reset" and parts[0] in _ALLOWED_SITES:
+            state = db.reset_mock_site_state(parts[0])
+            self._send_json(200, {"site": parts[0], "state": state})
+            return
+        if len(parts) == 1 and parts[0] in _ALLOWED_SITES:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body_raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(body_raw.decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"detail": "Invalid JSON body."})
+                return
+            state_val = body.get("state") if isinstance(body, dict) and "state" in body else body
+            saved = db.set_mock_site_state(parts[0], state_val)
+            self._send_json(200, {"site": parts[0], "state": saved})
+            return
+        self._send_json(404, {"detail": "Unsupported mock-state endpoint."})
+
 
 class MockSiteServer:
     """Serves only sites/streamly and sites/cookienest on 127.0.0.1:<ephemeral>."""
@@ -159,7 +205,10 @@ class MockSiteServer:
         parsed = urlparse(url)
         if parsed.scheme != parsed_base.scheme or parsed.netloc != parsed_base.netloc:
             return False
-        return any(parsed.path.startswith(f"/{site}/") for site in _ALLOWED_SITES)
+        return (
+            parsed.path.startswith("/mock-state/")
+            or any(parsed.path.startswith(f"/{site}/") for site in _ALLOWED_SITES)
+        )
 
     def stop(self) -> None:
         with self._lock:
@@ -501,6 +550,10 @@ class BrowserSessionManager:
 
         await page.route("**/*", _route_guard)
         await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+        try:
+            await page.wait_for_function("() => window.__VETO_HYDRATED__ === true", timeout=2000)
+        except Exception:
+            pass
 
         managed = ManagedBrowserSession(context=context, page=page, site=site)
         self._sessions[session_id] = managed
@@ -1036,7 +1089,7 @@ _rate_lock = threading.Lock()
 @app.middleware("http")
 async def security_and_rate_limit_middleware(request: Request, call_next):
     path = request.url.path
-    if path != "/health" and not path.startswith("/sites/"):
+    if path != "/health" and not path.startswith("/sites/") and not path.startswith("/mock-state/"):
         client_ip = request.client.host if request.client else "unknown"
         limit = _get_rate_limit_per_minute()
         now = time.monotonic()
@@ -1091,9 +1144,26 @@ class MandatePayload(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
-    site: Literal["streamly", "cookienest"] = "streamly"
+    site: Literal["streamly", "cookienest", "flyclaim"] = "streamly"
     mode: Literal["granular", "direct"] = "granular"
     mandate: Optional[MandatePayload] = None
+
+
+_MANDATORY_FORBIDDEN_ACTIONS: frozenset[str] = _UNCONDITIONALLY_FORBIDDEN | frozenset({"purchase"})
+
+
+def _enforce_mandatory_safety(data: dict[str, Any]) -> dict[str, Any]:
+    """Ensure mandatory safety restrictions can never be removed or moved to allowed/approval."""
+    forbidden = set(data.get("forbidden_actions") or [])
+    forbidden.update(_MANDATORY_FORBIDDEN_ACTIONS)
+    allowed = [a for a in (data.get("allowed_actions") or []) if a not in forbidden]
+    approval = [a for a in (data.get("approval_required_actions") or []) if a not in forbidden]
+    return {
+        **data,
+        "allowed_actions": allowed,
+        "forbidden_actions": sorted(forbidden),
+        "approval_required_actions": approval,
+    }
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -1136,6 +1206,33 @@ def health() -> dict[str, Any]:
     return {"status": "ok", "service": "veto-backend"}
 
 
+class MockStateUpdateRequest(BaseModel):
+    state: Any = None
+
+
+@app.get("/mock-state/{site}")
+def get_mock_state(site: str) -> dict[str, Any]:
+    if site not in _ALLOWED_SITES:
+        raise HTTPException(status_code=404, detail=f"Unsupported mock site '{site}'.")
+    return {"site": site, "state": db.get_mock_site_state(site)}
+
+
+@app.post("/mock-state/{site}")
+def update_mock_state(site: str, payload: MockStateUpdateRequest) -> dict[str, Any]:
+    if site not in _ALLOWED_SITES:
+        raise HTTPException(status_code=404, detail=f"Unsupported mock site '{site}'.")
+    saved = db.set_mock_site_state(site, payload.state)
+    return {"site": site, "state": saved}
+
+
+@app.post("/mock-state/{site}/reset")
+def reset_mock_state(site: str) -> dict[str, Any]:
+    if site not in _ALLOWED_SITES:
+        raise HTTPException(status_code=404, detail=f"Unsupported mock site '{site}'.")
+    reset_val = db.reset_mock_site_state(site)
+    return {"site": site, "state": reset_val}
+
+
 @app.get("/workflows")
 def list_workflows() -> dict[str, Any]:
     """Return supported demo workflows using Member 1's actual mandate factories."""
@@ -1151,6 +1248,7 @@ def list_workflows() -> dict[str, Any]:
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(streamly_cancellation_mandate()),
+                "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
             },
             {
                 "site": "cookienest",
@@ -1162,6 +1260,7 @@ def list_workflows() -> dict[str, Any]:
                 ),
                 "modes": ["granular", "direct"],
                 "default_mandate": db.serialize_mandate(cookienest_reject_mandate()),
+                "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
             },
             {
                 "site": "flyclaim",
@@ -1174,6 +1273,7 @@ def list_workflows() -> dict[str, Any]:
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(flyclaim_enquiry_mandate()),
+                "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
             },
         ]
     }
@@ -1184,7 +1284,8 @@ def create_session(payload: CreateSessionRequest) -> dict[str, Any]:
     db.init_db()
     if payload.mandate is not None:
         try:
-            mandate = create_mandate(payload.mandate.model_dump())
+            enforced_payload = _enforce_mandatory_safety(payload.mandate.model_dump())
+            mandate = create_mandate(enforced_payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:

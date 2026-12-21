@@ -5,6 +5,8 @@ import {
   denyDecision,
   downloadEvidence,
   fetchWorkflows,
+  getMockSiteState,
+  resetMockSiteState,
   runSession,
   verifyChain,
 } from './api';
@@ -13,10 +15,21 @@ import ApprovalCard from './components/ApprovalCard';
 import EvidencePanel from './components/EvidencePanel';
 import MandateCard from './components/MandateCard';
 
+const THEME_STORAGE_KEY = 'veto_dashboard_theme';
+
+function readInitialTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return saved === 'paper-ledger' ? 'paper-ledger' : 'veto-dark';
+  } catch {
+    return 'veto-dark';
+  }
+}
+
 function statusBadgeClass(status) {
   switch (status) {
     case 'verified':
-      return 'border-limeaccent text-obsidian bg-limeaccent font-semibold';
+      return 'border-limeaccent text-accentink bg-limeaccent font-semibold';
     case 'awaiting_approval':
       return 'border-amberwarn text-amberwarn bg-amberwarn/10';
     case 'denied':
@@ -31,10 +44,51 @@ function statusBadgeClass(status) {
   }
 }
 
+function cloneMandate(m) {
+  if (!m) return null;
+  return {
+    goal: m.goal || '',
+    allowed_actions: Array.isArray(m.allowed_actions) ? [...m.allowed_actions] : [],
+    forbidden_actions: Array.isArray(m.forbidden_actions) ? [...m.forbidden_actions] : [],
+    approval_required_actions: Array.isArray(m.approval_required_actions)
+      ? [...m.approval_required_actions]
+      : [],
+    data_sharing_restrictions: m.data_sharing_restrictions
+      ? { ...m.data_sharing_restrictions }
+      : {},
+  };
+}
+
+function statusLabelText(status) {
+  switch (status) {
+    case 'verified':
+      return 'Verified';
+    case 'awaiting_approval':
+      return 'Needs Approval';
+    case 'denied':
+      return 'Denied by User';
+    case 'verification_failed':
+      return 'Verification Failed';
+    case 'halted':
+      return 'Stopped';
+    case 'running':
+      return 'Running';
+    case 'error':
+      return 'Error';
+    default:
+      return 'Ready';
+  }
+}
+
 export default function App() {
+  const [theme, setTheme] = useState(readInitialTheme);
+  const [activeView, setActiveView] = useState('dashboard');
+
   const [workflows, setWorkflows] = useState([]);
   const [selectedSite, setSelectedSite] = useState('streamly');
   const [selectedMode, setSelectedMode] = useState('granular');
+  const [draftMandate, setDraftMandate] = useState(null);
+  const [mockStates, setMockStates] = useState({});
 
   const [sessionId, setSessionId] = useState('');
   const [sessionToken, setSessionToken] = useState('');
@@ -44,12 +98,50 @@ export default function App() {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors in restricted contexts
+    }
+  }, [theme]);
+
+  async function refreshAllMockStates(siteList = ['streamly', 'cookienest', 'flyclaim']) {
+    try {
+      const entries = await Promise.all(
+        siteList.map(async (site) => {
+          try {
+            const res = await getMockSiteState(site);
+            return [site, res.state];
+          } catch {
+            return [site, undefined];
+          }
+        })
+      );
+      setMockStates((prev) => {
+        const next = { ...prev };
+        for (const [site, st] of entries) {
+          if (st !== undefined) next[site] = st;
+        }
+        return next;
+      });
+    } catch {
+      // ignore non-fatal mock state poll errors
+    }
+  }
+
+  useEffect(() => {
     let mounted = true;
     fetchWorkflows()
       .then((data) => {
         if (!mounted) return;
         const list = Array.isArray(data?.workflows) ? data.workflows : [];
         setWorkflows(list);
+        const initial = list.find((w) => w.site === selectedSite) || list[0];
+        if (initial?.default_mandate) {
+          setDraftMandate(cloneMandate(initial.default_mandate));
+        }
+        refreshAllMockStates(list.map((w) => w.site));
       })
       .catch((err) => {
         if (!mounted) return;
@@ -60,22 +152,50 @@ export default function App() {
     };
   }, []);
 
+  function handleSelectSite(site) {
+    setSelectedSite(site);
+    const wf = workflows.find((w) => w.site === site);
+    if (wf?.default_mandate) {
+      setDraftMandate(cloneMandate(wf.default_mandate));
+    }
+  }
+
+  function handleResetMandateDefaults() {
+    const wf = workflows.find((w) => w.site === selectedSite);
+    if (wf?.default_mandate) {
+      setDraftMandate(cloneMandate(wf.default_mandate));
+    }
+  }
+
+  async function handleResetMockSite(site) {
+    setError('');
+    try {
+      const res = await resetMockSiteState(site);
+      setMockStates((prev) => ({ ...prev, [site]: res.state }));
+    } catch (err) {
+      setError(`Could not reset ${site} demo state: ${err.message}`);
+    }
+  }
+
   async function handleStartSession() {
     setError('');
     setBusy(true);
     try {
       const wf = workflows.find((w) => w.site === selectedSite);
+      const mandateToSend = draftMandate || wf?.default_mandate || undefined;
       const created = await createSession({
         site: selectedSite,
         mode: selectedSite === 'cookienest' ? selectedMode : 'granular',
-        mandate: wf?.default_mandate || undefined,
+        mandate: mandateToSend,
       });
       setSessionId(created.session_id);
       setSessionToken(created.session_token);
       setSessionData(created);
+      setActiveView('session');
 
       const progressed = await runSession(created.session_id, created.session_token);
       setSessionData(progressed);
+      refreshAllMockStates([selectedSite]);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -90,6 +210,7 @@ export default function App() {
     try {
       const updated = await approveDecision(sessionId, sessionToken, decisionId);
       setSessionData(updated);
+      refreshAllMockStates([updated?.session?.site || selectedSite]);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -139,10 +260,22 @@ export default function App() {
     setSessionId('');
     setSessionToken('');
     setSessionData(null);
+    setActiveView('dashboard');
     setError('');
   }
 
+  function handleBackToDashboard() {
+    setActiveView('dashboard');
+  }
+
+  function handleResumeSession() {
+    if (!sessionData?.session) return;
+    setActiveView('session');
+  }
+
   const session = sessionData?.session || null;
+  const hasSession = Boolean(session);
+  const showSessionView = hasSession && activeView === 'session';
   const workflowStatus = session?.status || 'idle';
   const browserStatus = session?.browser_status || 'idle';
   const chainValid = sessionData?.chain_integrity?.valid;
@@ -150,68 +283,165 @@ export default function App() {
   return (
     <div className="min-h-screen bg-obsidian text-warmwhite flex flex-col">
       {/* Masthead */}
-      <header className="border-b border-slateborder bg-charcoal">
-        <div className="max-w-[1440px] mx-auto px-5 py-4 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-baseline gap-4">
-            <h1 className="text-xl font-bold tracking-[0.22em] text-warmwhite">
-              VETO
-            </h1>
-            <span className="font-mono text-xs text-limeaccent tracking-wide">
-              Your call. Every time.
-            </span>
+      <header className="veto-masthead">
+        <div className="max-w-[1440px] mx-auto px-5 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="veto-brand-mark" aria-hidden="true">V</span>
+            <div className="flex flex-col sm:flex-row sm:items-center sm:gap-3 min-w-0">
+              <h1 className="text-[19px] font-bold tracking-[0.26em] text-warmwhite shrink-0 leading-none">
+                VETO
+              </h1>
+              <span className="h-3.5 w-px bg-slateborder hidden sm:block" aria-hidden="true" />
+              <span className="font-mono text-[11px] font-medium text-limeaccent tracking-[0.04em] mt-0.5 sm:mt-0">
+                Your call. Every time.
+              </span>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4 font-mono text-[11px]">
+          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 font-mono text-[11px]">
             <div className="flex items-center gap-2">
               <span className="text-mutedtext uppercase">Workflow</span>
-              <span className="text-warmwhite uppercase">{session?.site || selectedSite}</span>
+              <span className="text-warmwhite font-medium uppercase">
+                {session?.site || selectedSite}
+              </span>
             </div>
-            <div className="h-3 w-px bg-slateborder" aria-hidden="true" />
+            <div className="h-3.5 w-px bg-slateborder" aria-hidden="true" />
             <div className="flex items-center gap-2">
               <span className="text-mutedtext uppercase">Browser</span>
-              <span className="text-warmwhite uppercase">{browserStatus}</span>
+              <span className="text-warmwhite font-medium uppercase">{browserStatus}</span>
             </div>
-            <div className="h-3 w-px bg-slateborder" aria-hidden="true" />
+            <div className="h-3.5 w-px bg-slateborder" aria-hidden="true" />
             <span className={`veto-tag ${statusBadgeClass(workflowStatus)}`}>
-              {workflowStatus}
+              {statusLabelText(workflowStatus)}
             </span>
+            <div className="h-3.5 w-px bg-slateborder hidden sm:block" aria-hidden="true" />
+
+            {/* Compact Two-Theme Switcher */}
+            <div
+              className="veto-theme-switcher"
+              role="group"
+              aria-label="Dashboard theme"
+            >
+              <button
+                type="button"
+                aria-pressed={theme === 'veto-dark'}
+                onClick={() => setTheme('veto-dark')}
+                className={`veto-theme-btn ${
+                  theme === 'veto-dark' ? 'veto-theme-btn-active' : ''
+                }`}
+              >
+                Veto Dark
+              </button>
+              <button
+                type="button"
+                aria-pressed={theme === 'paper-ledger'}
+                onClick={() => setTheme('paper-ledger')}
+                className={`veto-theme-btn ${
+                  theme === 'paper-ledger' ? 'veto-theme-btn-active' : ''
+                }`}
+              >
+                Paper Ledger
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Session telemetry bar */}
-        <div className="border-t border-slateborder bg-obsidian">
-          <div className="max-w-[1440px] mx-auto px-5 py-2 flex flex-wrap items-center justify-between gap-3 font-mono text-[10px] text-mutedtext">
-            <div className="flex flex-wrap items-center gap-4">
-              <span>
+        {/* Plain-language orientation + Session telemetry sub-bar */}
+        <div className="border-t border-slateborder bg-obsidian/95">
+          <div className="max-w-[1440px] mx-auto px-5 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-[11px] text-neutraltext">
+            <span className="leading-snug">
+              VETO acts on websites within your rules — automatically blocking dark patterns and pausing for your approval before consequential actions.
+            </span>
+            <div className="flex flex-wrap items-center gap-4 font-mono text-[10px] text-mutedtext">
+              <span className="select-text">
                 SESSION:{' '}
-                <strong className="text-neutraltext font-normal">
+                <strong className="text-neutraltext font-medium">
                   {sessionId || 'Not started'}
                 </strong>
               </span>
-              <span>
-                CHAIN:{' '}
-                <strong
-                  className={
+              <div className="h-3 w-px bg-slateborder" aria-hidden="true" />
+              <span className="inline-flex items-center gap-1.5">
+                AUDIT CHAIN:
+                <span
+                  className={`veto-tag ${
                     chainValid === true
-                      ? 'text-limeaccent font-normal'
+                      ? 'border-limeaccent/60 text-limeaccent bg-limeaccent/10'
                       : chainValid === false
-                        ? 'text-crimsonblock font-normal'
-                        : 'text-neutraltext font-normal'
-                  }
+                        ? 'border-crimsonblock/70 text-crimsonblock bg-crimsonblock/10'
+                        : 'border-slateborder text-mutedtext bg-graphite'
+                  }`}
                 >
                   {chainValid === true ? 'INTACT' : chainValid === false ? 'TAMPERED' : 'IDLE'}
-                </strong>
+                </span>
               </span>
-            </div>
-            <div className="truncate max-w-xl">
-              URL: <span className="text-neutraltext">{session?.current_url || '—'}</span>
             </div>
           </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-5 py-6 flex flex-col gap-5">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-5 sm:px-6 pt-7 pb-14 flex flex-col gap-6">
+        {/* Session Back Navigation Bar (shown in active session view) */}
+        {showSessionView && (
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slateborder">
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleBackToDashboard}
+                className="veto-back-nav"
+                aria-label="Back to Dashboard"
+              >
+                <span aria-hidden="true">←</span>
+                <span>Back to Dashboard</span>
+              </button>
+              <span className="font-mono text-[11px] text-mutedtext">
+                Active session preserved — returning to dashboard keeps your history and evidence intact.
+              </span>
+            </div>
+            <span className="veto-tag border-slateborder text-neutraltext bg-graphite">
+              Session View
+            </span>
+          </div>
+        )}
+
+        {/* Preserved Session Banner (shown on dashboard when a session exists in memory) */}
+        {hasSession && !showSessionView && (
+          <div
+            role="region"
+            aria-label="Preserved session"
+            className="border border-limeaccent/40 bg-charcoal px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
+              <span className={`veto-tag ${statusBadgeClass(workflowStatus)}`}>
+                {statusLabelText(workflowStatus)}
+              </span>
+              <span className="font-mono text-xs text-warmwhite truncate">
+                Session <span className="text-limeaccent">{sessionId}</span> ({session?.site}) is preserved with{' '}
+                {(sessionData?.events || []).length}{' '}
+                {(sessionData?.events || []).length === 1 ? 'event' : 'events'}.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleResumeSession}
+                className="veto-btn-primary text-[11px] py-1.5 px-3"
+              >
+                <span>Resume Session</span>
+                <span aria-hidden="true">→</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleResetSession}
+                disabled={busy}
+                className="veto-btn-secondary text-[10px] py-1.5 px-2.5"
+              >
+                New Session
+              </button>
+            </div>
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
@@ -221,23 +451,29 @@ export default function App() {
             <button
               type="button"
               onClick={() => setError('')}
-              className="uppercase tracking-wider underline text-[10px]"
+              className="veto-btn-secondary border-crimsonblock/50 text-crimsonblock py-1 px-2 text-[10px] shrink-0"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Column: Mandate, Approval, Activity */}
-          <div className="lg:col-span-7 flex flex-col gap-5">
+          <div className="lg:col-span-7 flex flex-col gap-6 min-w-0">
             <MandateCard
               workflows={workflows}
               selectedSite={selectedSite}
-              onSelectSite={setSelectedSite}
+              onSelectSite={handleSelectSite}
               selectedMode={selectedMode}
               onSelectMode={setSelectedMode}
+              draftMandate={draftMandate}
+              onChangeMandate={setDraftMandate}
+              onResetMandateDefaults={handleResetMandateDefaults}
+              mockStates={mockStates}
+              onResetMockSite={handleResetMockSite}
               sessionData={sessionData}
+              showSessionView={showSessionView}
               busy={busy}
               onStartSession={handleStartSession}
               onResetSession={handleResetSession}
@@ -254,10 +490,12 @@ export default function App() {
           </div>
 
           {/* Right Column: Verification, Hash Chain, Dark Patterns, Screenshots */}
-          <div className="lg:col-span-5 flex flex-col gap-5">
+          <div className="lg:col-span-5 flex flex-col gap-6 min-w-0">
             <EvidencePanel
               sessionId={sessionId}
               sessionToken={sessionToken}
+              sessionStatus={workflowStatus}
+              events={sessionData?.events || []}
               detections={sessionData?.detections || []}
               verification={sessionData?.verification || null}
               chainIntegrity={sessionData?.chain_integrity || null}
@@ -270,7 +508,7 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="border-t border-slateborder bg-charcoal py-3 px-5">
+      <footer className="border-t border-slateborder bg-charcoal py-3.5 px-5 mt-auto">
         <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-mutedtext">
           <span>VETO — Deterministic safety enforcement for untrusted web interfaces.</span>
           <span>Live backend data only. No simulated verdicts.</span>

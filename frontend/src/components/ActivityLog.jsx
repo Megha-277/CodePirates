@@ -3,7 +3,7 @@ import React from 'react';
 const VERDICT_STYLES = {
   ALLOW: 'border-limeaccent/50 text-limeaccent bg-limeaccent/10',
   EXECUTED: 'border-limeaccent/50 text-limeaccent bg-limeaccent/10',
-  VERIFIED: 'border-limeaccent text-obsidian bg-limeaccent font-semibold',
+  VERIFIED: 'border-limeaccent text-accentink bg-limeaccent font-semibold',
   APPROVED: 'border-limeaccent/60 text-limeaccent bg-limeaccent/10',
   BLOCK: 'border-crimsonblock/60 text-crimsonblock bg-crimsonblock/10',
   DENIED: 'border-crimsonblock/60 text-crimsonblock bg-crimsonblock/10',
@@ -11,8 +11,23 @@ const VERDICT_STYLES = {
   EXECUTION_FAILED: 'border-crimsonblock text-crimsonblock bg-crimsonblock/15',
   ERROR: 'border-crimsonblock text-crimsonblock bg-crimsonblock/15',
   REQUEST_APPROVAL: 'border-amberwarn/70 text-amberwarn bg-amberwarn/10',
-  DETECTED: 'border-amberwarn/50 text-amberwarn bg-amberwarn/5',
+  DETECTED: 'border-amberwarn/50 text-amberwarn bg-amberwarn/10',
   CREATED: 'border-slateborder text-neutraltext bg-graphite',
+};
+
+const VERDICT_LABELS = {
+  ALLOW: 'Allowed',
+  EXECUTED: 'Executed',
+  VERIFIED: 'Verified',
+  APPROVED: 'Approved',
+  BLOCK: 'Blocked',
+  DENIED: 'Denied',
+  FAILED: 'Failed',
+  EXECUTION_FAILED: 'Exec Failed',
+  ERROR: 'Error',
+  REQUEST_APPROVAL: 'Needs Approval',
+  DETECTED: 'Dark Pattern',
+  CREATED: 'Created',
 };
 
 function formatTime(iso) {
@@ -37,21 +52,24 @@ export default function ActivityLog({ events }) {
   const list = Array.isArray(events) ? events : [];
 
   return (
-    <section className="veto-panel p-5 flex flex-col gap-3" aria-label="Activity Log">
-      <div className="flex items-center justify-between border-b border-slateborder pb-3">
+    <section className="veto-panel p-5 sm:p-6 flex flex-col gap-4" aria-label="Activity Log">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slateborder pb-4">
         <div>
-          <div className="veto-label">03 / Decision &amp; Execution Stream</div>
-          <h2 className="text-base font-semibold tracking-tight text-warmwhite mt-1">
-            Activity Log
+          <div className="flex items-center">
+            <span className="veto-section-num">03</span>
+            <span className="veto-label">Step-by-Step History</span>
+          </div>
+          <h2 className="text-[17px] font-semibold tracking-tight text-warmwhite mt-2">
+            What VETO Did
           </h2>
         </div>
-        <span className="font-mono text-[11px] text-mutedtext">
+        <span className="veto-tag border-slateborder text-mutedtext bg-graphite tabular-nums">
           {list.length} {list.length === 1 ? 'event' : 'events'}
         </span>
       </div>
 
       {list.length === 0 ? (
-        <div className="py-8 text-center font-mono text-xs text-mutedtext border border-dashed border-slateborder">
+        <div className="py-8 px-4 text-center font-mono text-xs text-mutedtext border border-dashed border-slateborder">
           No recorded events yet. Start a session to run the VETO pipeline.
         </div>
       ) : (
@@ -65,20 +83,22 @@ export default function ActivityLog({ events }) {
             const shortHash = ev.entry_hash ? ev.entry_hash.slice(0, 12) : '—';
 
             return (
-              <div key={`${ev.seq}-${ev.entry_hash}`} className="p-3 hover:bg-graphite/60">
+              <div key={`${ev.seq}-${ev.entry_hash}`} className="p-3.5 transition-colors hover:bg-graphite/45">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="font-mono text-[10px] text-mutedtext w-6 shrink-0">
+                    <span className="font-mono text-[10px] text-mutedtext w-7 shrink-0 tabular-nums">
                       #{String(ev.seq).padStart(2, '0')}
                     </span>
-                    <span className={`veto-tag ${badgeClass}`}>{ev.verdict}</span>
-                    <span className="font-mono text-xs text-warmwhite truncate">
-                      {ev.action_kind}
+                    <span className={`veto-tag ${badgeClass}`}>
+                      {VERDICT_LABELS[ev.verdict] || ev.verdict}
+                    </span>
+                    <span className="font-mono text-xs font-medium text-warmwhite truncate">
+                      {String(ev.action_kind || '').replace(/_/g, ' ')}
                     </span>
                   </div>
-                  <div className="flex items-center gap-3 font-mono text-[10px] text-mutedtext shrink-0">
+                  <div className="flex items-center gap-3 font-mono text-[10px] text-mutedtext shrink-0 tabular-nums">
                     <span>{formatTime(ev.timestamp)}</span>
-                    <span title={ev.entry_hash}>sha256:{shortHash}</span>
+                    <span className="text-neutraltext/70" title={ev.entry_hash}>sha256:{shortHash}</span>
                   </div>
                 </div>
 

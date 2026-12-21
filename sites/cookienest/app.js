@@ -37,7 +37,7 @@
     }
   }
 
-  function saveConsent(decision, categories) {
+  function saveConsent(decision, categories, { syncRemote = true } = {}) {
     const record = {
       saved: true,
       decision,
@@ -54,14 +54,60 @@
     } catch (_err) {
       // Ignore storage errors in restricted browsing modes
     }
+    if (syncRemote) {
+      try {
+        window.fetch("/mock-state/cookienest", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ state: record }),
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_err) {
+        // Ignore network errors
+      }
+    }
     return record;
   }
 
-  function clearConsent() {
+  function clearConsent({ syncRemote = true } = {}) {
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch (_err) {
       // Ignore storage errors
+    }
+    if (syncRemote) {
+      try {
+        window.fetch("/mock-state/cookienest/reset", {
+          method: "POST",
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_err) {
+        // Ignore network errors
+      }
+    }
+  }
+
+  async function hydrateRemoteConsent() {
+    try {
+      const res = await window.fetch("/mock-state/cookienest", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data) return;
+      if (data.state && typeof data.state === "object" && data.state.categories) {
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data.state));
+        } catch (_err) {
+          // Ignore storage errors
+        }
+        renderUI(loadConsent());
+      } else if (data.state === null) {
+        clearConsent({ syncRemote: false });
+        renderUI(null);
+      }
+    } catch (_err) {
+      // Fallback silently to localStorage when backend is unavailable
+    } finally {
+      window.__VETO_HYDRATED__ = true;
     }
   }
 
@@ -285,5 +331,6 @@
   document.addEventListener("DOMContentLoaded", () => {
     bindEvents();
     renderUI(loadConsent());
+    hydrateRemoteConsent();
   });
 })();
