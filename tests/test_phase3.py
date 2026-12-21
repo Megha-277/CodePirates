@@ -258,8 +258,10 @@ class TestExecutorVerdictGuards:
 
     def test_allow_without_page_raises_value_error(self):
         d = _allow_decision(_proposal("click"))
-        with pytest.raises(ValueError, match="Page object"):
-            execute(d)
+        result = execute(d)
+        assert isinstance(result, ExecutionResult)
+        assert result.success is False
+        assert "Page object" in result.message or "page" in result.message.lower()
 
     def test_advocate_pipeline_block_raises_on_execute(self):
         """Full Advocate → Executor integration: blocked decisions never execute."""

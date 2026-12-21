@@ -352,8 +352,16 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
     # Guard: page is required for ALLOW decisions
     # ------------------------------------------------------------------
     if page is None:
-        raise ValueError(
-            "execute() requires a Playwright Page object for ALLOW decisions."
+        return ExecutionResult(
+            success=False,
+            message="execute() requires a Playwright Page object for ALLOW decisions.",
+            snapshot={
+                "timestamp":   datetime.now(timezone.utc).isoformat(),
+                "url":         "",
+                "title":       "",
+                "action_kind": decision.proposal.kind,
+                "selector":    decision.proposal.selector,
+            },
         )
 
     proposal = decision.proposal
