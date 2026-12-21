@@ -69,6 +69,8 @@ def serialize_proposal(proposal: ActionProposal) -> dict[str, Any]:
         "reason": proposal.reason,
         "risk": proposal.risk.value if isinstance(proposal.risk, RiskLevel) else str(proposal.risk),
         "value": proposal.value,
+        "candidate_id": proposal.candidate_id,
+        "scan_id": proposal.scan_id,
         "score": proposal.score,
     }
 
@@ -89,6 +91,8 @@ def deserialize_proposal(data: dict[str, Any]) -> ActionProposal:
         reason=str(data["reason"]),
         risk=risk,
         value=data.get("value"),
+        candidate_id=str(data.get("candidate_id", "")),
+        scan_id=str(data.get("scan_id", "")),
         score=float(data.get("score", 0.0)),
     )
 

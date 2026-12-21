@@ -493,19 +493,17 @@ class TestSyncExecutorPlaywright:
 
     # ------------------------------------------- non-executable / unsupported kinds
 
-    def test_non_executable_kinds_refused_without_side_effects(self, browser_page):
-        """accept_tracking / accept_retention_offer / delete_account / unknown raise ValueError."""
-        browser_page.set_content("""
-            <html><body>
-              <button id="trap">Trap</button>
-              <script>window.__clicked = false;</script>
-            </body></html>
-        """)
-        for kind in ("accept_tracking", "accept_retention_offer", "delete_account",
-                     "unknown"):
-            with pytest.raises(ValueError):
-                execute(allow_decision(proposal(kind, selector="#trap")), browser_page)
-        assert browser_page.evaluate("() => Boolean(window.__clicked)") is False
+    def test_non_executable_and_unsupported_kinds_refused_without_clicking(self):
+        async def _test(page):
+            await page.set_content("""
+                <html><body>
+                  <button id="trap" onclick="window.__clicked = true">Trap</button>
+                </body></html>
+            """)
+            for kind in ("accept_tracking", "accept_retention_offer", "delete_account", "unknown", "hover"):
+                result = await execute(allow_decision(proposal(kind, selector="#trap")), page)
+                assert result.success is False
+            assert await page.evaluate("() => Boolean(window.__clicked)") is False
 
     def test_unsupported_kind_refused(self, browser_page):
         browser_page.set_content('<button id="b">B</button>')

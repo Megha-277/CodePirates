@@ -258,9 +258,9 @@ class TestGuardsAndVerifier:
         assert req_app.verdict == Verdict.REQUEST_APPROVAL
 
         with pytest.raises(ValueError, match="BLOCK"):
-            asyncio.run(executor.execute(blocked, None))  # type: ignore[arg-type]
+            asyncio.run(executor.execute_async(blocked, None))  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="REQUEST_APPROVAL"):
-            asyncio.run(executor.execute(req_app, None))  # type: ignore[arg-type]
+            asyncio.run(executor.execute_async(req_app, None))  # type: ignore[arg-type]
 
     def test_verifier_never_trusts_execution_success_alone(self):
         prop = ActionProposal("submit_cancellation", "Confirm", "#c", "final", RiskLevel.HIGH)
@@ -469,3 +469,27 @@ class TestLiveChromiumWorkflows:
                 main.mock_server.stop()
 
         asyncio.run(_run())
+
+    def test_windows_selector_loop_dispatches_playwright_to_proactor(self, isolated_env):
+        if sys.platform != "win32":
+            pytest.skip("Windows-specific SelectorEventLoop -> ProactorEventLoop test")
+
+        async def _run():
+            try:
+                created = main.create_session(
+                    main.CreateSessionRequest(site="cookienest", mode="direct")
+                )
+                sid = created["session_id"]
+                assert main.browser_manager._needs_worker_loop() is True
+                done = await main.run_session(sid)
+                assert done["session"]["status"] == "verified"
+                assert done["verification"]["success"] is True
+            finally:
+                await main.browser_manager.shutdown()
+                main.mock_server.stop()
+
+        asyncio.run(_run(), loop_factory=asyncio.SelectorEventLoop)
+
+    def test_format_exception_handles_empty_message_exceptions(self):
+        assert main._format_exception(NotImplementedError()) == "NotImplementedError"
+        assert main._format_exception(RuntimeError("boom")) == "RuntimeError: boom"
