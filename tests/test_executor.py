@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 import pytest
 
 from advocate import AdvocateDecision, Verdict, check
-from executor import ExecutionResult, execute
+from executor import ExecutionResult, execute_async as execute
 from mandate import (
     cookienest_reject_mandate,
     create_mandate,
@@ -443,8 +443,8 @@ class TestAsyncExecutorPlaywright:
                 </body></html>
             """)
             for kind in ("accept_tracking", "accept_retention_offer", "delete_account", "unknown", "hover"):
-                result = await execute(allow_decision(proposal(kind, selector="#trap")), page)
-                assert result.success is False
+                with pytest.raises(ValueError):
+                    await execute(allow_decision(proposal(kind, selector="#trap")), page)
             assert await page.evaluate("() => Boolean(window.__clicked)") is False
 
         run_with_page(_test)

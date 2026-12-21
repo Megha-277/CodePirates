@@ -258,9 +258,9 @@ class TestGuardsAndVerifier:
         assert req_app.verdict == Verdict.REQUEST_APPROVAL
 
         with pytest.raises(ValueError, match="BLOCK"):
-            asyncio.run(executor.execute(blocked, None))  # type: ignore[arg-type]
+            asyncio.run(executor.execute_async(blocked, None))  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="REQUEST_APPROVAL"):
-            asyncio.run(executor.execute(req_app, None))  # type: ignore[arg-type]
+            asyncio.run(executor.execute_async(req_app, None))  # type: ignore[arg-type]
 
     def test_verifier_never_trusts_execution_success_alone(self):
         prop = ActionProposal("submit_cancellation", "Confirm", "#c", "final", RiskLevel.HIGH)
