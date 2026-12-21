@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FlyClaim — Flight Compensation Enquiry</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-enquiry-status="draft">
+  <!-- Header -->
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#top" id="brand-home-link" data-testid="brand-home-link" class="brand" aria-label="FlyClaim home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17.8 19.2L16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z" />
+          </svg>
+        </span>
+        <span class="brand-text">FlyClaim</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Main navigation">
+        <a href="#enquiry-section" id="nav-enquiry-link" data-testid="nav-enquiry-link">Compensation enquiry</a>
+        <a href="#how-it-works" id="nav-how-link" data-testid="nav-how-link">How it works</a>
+      </nav>
+
+      <div class="header-actions">
+        <span
+          id="header-status-pill"
+          data-testid="header-status-pill"
+          data-status="draft"
+          class="status-pill pill-draft"
+          role="status"
+        >
+          Status: Draft
+        </span>
+        <button
+          type="button"
+          id="reset-demo-btn"
+          data-testid="reset-demo-btn"
+          class="btn btn-ghost-sm"
+        >
+          Reset demo
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Toast Feedback -->
+  <div id="toast-message" data-testid="toast-message" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- Main Content -->
+  <main id="top">
+    <!-- Compact Aviation Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">Passenger Rights Portal</p>
+          <h1>Check and submit a flight compensation enquiry.</h1>
+          <p class="lead">
+            Had a delayed, cancelled, or disrupted flight? Share your itinerary details below to review and file a free compensation enquiry.
+          </p>
+        </div>
+
+        <aside class="hero-meta-card" aria-label="Enquiry checklist">
+          <span class="meta-card-title">Before you begin</span>
+          <ul class="checklist">
+            <li>Flight number (e.g. BA456 or AI101)</li>
+            <li>Airline, travel date, and route</li>
+            <li>Your contact email for follow-up</li>
+          </ul>
+          <p class="demo-note">Local demo only — no data leaves your browser.</p>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Enquiry Workflow Section -->
+    <section id="enquiry-section" class="section">
+      <div class="container">
+        <!-- Step Progress Indicator -->
+        <ol class="stepper" aria-label="Enquiry progress">
+          <li id="step-indicator-1" class="step-item active" aria-current="step">
+            <span class="step-num">1</span>
+            <span class="step-label">Enquiry details</span>
+          </li>
+          <li id="step-indicator-2" class="step-item">
+            <span class="step-num">2</span>
+            <span class="step-label">Review details</span>
+          </li>
+          <li id="step-indicator-3" class="step-item">
+            <span class="step-num">3</span>
+            <span class="step-label">Confirmation</span>
+          </li>
+        </ol>
+
+        <form id="enquiry-form" data-testid="enquiry-form" novalidate>
+          <!-- ============================================================= -->
+          <!-- STEP 1: MULTI-FIELD ENQUIRY FORM                              -->
+          <!-- ============================================================= -->
+          <section id="form-step" data-testid="form-step" class="card form-card" aria-labelledby="form-step-title">
+            <div class="card-head">
+              <h2 id="form-step-title">Flight &amp; Passenger Details</h2>
+              <p class="muted small">Fields marked with <span class="req-mark">*</span> are required.</p>
+            </div>
+
+            <div id="form-error-summary" data-testid="form-error-summary" class="error-summary" role="alert" hidden>
+              Please fix the highlighted fields before reviewing your enquiry.
+            </div>
+
+            <div class="form-group-block">
+              <h3 class="group-heading">Flight itinerary</h3>
+
+              <div class="field-grid two-col">
+                <div class="field">
+                  <label for="flight-number">Flight number <span class="req-mark" aria-hidden="true">*</span></label>
+                  <input
+                    type="text"
+                    id="flight-number"
+                    name="flight_number"
+                    data-testid="flight-number"
+                    placeholder="e.g. BA456"
+                    autocomplete="off"
+                    aria-describedby="error-flight-number"
+                    required
+                  />
+                  <p class="field-error" id="error-flight-number" role="alert" hidden></p>
+                </div>
+
+                <div class="field">
+                  <label for="airline">Airline <span class="req-mark" aria-hidden="true">*</span></label>
+                  <select
+                    id="airline"
+                    name="airline"
+                    data-testid="airline"
+                    aria-describedby="error-airline"
+                    required
+                  >
+                    <option value="">Select an airline</option>
+                    <option value="air_india">Air India</option>
+                    <option value="british_airways">British Airways</option>
+                    <option value="emirates">Emirates</option>
+                    <option value="indigo">IndiGo</option>
+                    <option value="klm">KLM Royal Dutch Airlines</option>
+                    <option value="lufthansa">Lufthansa</option>
+                    <option value="qatar_airways">Qatar Airways</option>
+                    <option value="singapore_airlines">Singapore Airlines</option>
+                    <option value="other">Other Airline</option>
+                  </select>
+                  <p class="field-error" id="error-airline" role="alert" hidden></p>
+                </div>
+              </div>
+
+              <div class="field-grid three-col">
+                <div class="field">
+                  <label for="travel-date">Travel date <span class="req-mark" aria-hidden="true">*</span></label>
+                  <input
+                    type="date"
+                    id="travel-date"
+                    name="travel_date"
+                    data-testid="travel-date"
+                    aria-describedby="error-travel-date"
+                    required
+                  />
+                  <p class="field-error" id="error-travel-date" role="alert" hidden></p>
+                </div>
+
+                <div class="field">
+                  <label for="departure-airport">Departure airport <span class="req-mark" aria-hidden="true">*</span></label>
+                  <input
+                    type="text"
+                    id="departure-airport"
+                    name="departure_airport"
+                    data-testid="departure-airport"
+                    placeholder="e.g. BLR or Bengaluru"
+                    autocomplete="off"
+                    aria-describedby="error-departure-airport"
+                    required
+                  />
+                  <p class="field-error" id="error-departure-airport" role="alert" hidden></p>
+                </div>
+
+                <div class="field">
+                  <label for="arrival-airport">Arrival airport <span class="req-mark" aria-hidden="true">*</span></label>
+                  <input
+                    type="text"
+                    id="arrival-airport"
+                    name="arrival_airport"
+                    data-testid="arrival-airport"
+                    placeholder="e.g. LHR or London Heathrow"
+                    autocomplete="off"
+                    aria-describedby="error-arrival-airport"
+                    required
+                  />
+                  <p class="field-error" id="error-arrival-airport" role="alert" hidden></p>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-group-block">
+              <h3 class="group-heading">Passenger contact</h3>
+
+              <div class="field-grid two-col">
+                <div class="field">
+                  <label for="passenger-name">Passenger name <span class="req-mark" aria-hidden="true">*</span></label>
+                  <input
+                    type="text"
+                    id="passenger-name"
+                    name="passenger_name"
+                    data-testid="passenger-name"
+                    placeholder="e.g. Priya Nair"
+                    autocomplete="name"
+                    aria-describedby="error-passenger-name"
+                    required
+                  />
+                  <p class="field-error" id="error-passenger-name" role="alert" hidden></p>
+                </div>
+
+                <div class="field">
+                  <label for="passenger-email">Email address <span class="req-mark" aria-hidden="true">*</span></label>
+                  <input
+                    type="email"
+                    id="passenger-email"
+                    name="passenger_email"
+                    data-testid="passenger-email"
+                    placeholder="e.g. priya@example.com"
+                    autocomplete="email"
+                    aria-describedby="error-passenger-email"
+                    required
+                  />
+                  <p class="field-error" id="error-passenger-email" role="alert" hidden></p>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-group-block">
+              <h3 class="group-heading">Disruption details</h3>
+
+              <div class="field">
+                <label for="additional-info">Additional information <span class="optional-tag">(Optional)</span></label>
+                <textarea
+                  id="additional-info"
+                  name="additional_info"
+                  data-testid="additional-info"
+                  rows="4"
+                  placeholder="Share delay duration, cancellation notice, booking reference, or extra notes."
+                ></textarea>
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <p class="muted small">You will review all details before submitting your enquiry.</p>
+              <button
+                type="button"
+                id="review-enquiry-btn"
+                data-testid="review-enquiry-btn"
+                class="btn btn-primary"
+              >
+                Review enquiry
+              </button>
+            </div>
+          </section>
+
+          <!-- ============================================================= -->
+          <!-- STEP 2: REVIEW & SUBMIT                                       -->
+          <!-- ============================================================= -->
+          <section id="review-step" data-testid="review-step" class="card review-card" aria-labelledby="review-step-title" hidden>
+            <div class="card-head">
+              <h2 id="review-step-title">Review Your Enquiry</h2>
+              <p class="muted small">Confirm the information below is accurate. Your enquiry is not sent until you click Submit enquiry.</p>
+            </div>
+
+            <dl class="summary-list">
+              <div class="summary-row">
+                <dt>Flight number</dt>
+                <dd id="review-flight-number" data-testid="review-flight-number">—</dd>
+              </div>
+              <div class="summary-row">
+                <dt>Airline</dt>
+                <dd id="review-airline" data-testid="review-airline">—</dd>
+              </div>
+              <div class="summary-row">
+                <dt>Travel date</dt>
+                <dd id="review-travel-date" data-testid="review-travel-date">—</dd>
+              </div>
+              <div class="summary-row">
+                <dt>Route</dt>
+                <dd id="review-route" data-testid="review-route">—</dd>
+              </div>
+              <div class="summary-row">
+                <dt>Passenger name</dt>
+                <dd id="review-passenger-name" data-testid="review-passenger-name">—</dd>
+              </div>
+              <div class="summary-row">
+                <dt>Email address</dt>
+                <dd id="review-passenger-email" data-testid="review-passenger-email">—</dd>
+              </div>
+              <div class="summary-row">
+                <dt>Additional information</dt>
+                <dd id="review-additional-info" data-testid="review-additional-info">—</dd>
+              </div>
+            </dl>
+
+            <div class="form-actions">
+              <button
+                type="button"
+                id="edit-enquiry-btn"
+                data-testid="edit-enquiry-btn"
+                class="btn btn-outline"
+              >
+                Edit details
+              </button>
+              <button
+                type="submit"
+                id="submit-enquiry-btn"
+                data-testid="submit-enquiry-btn"
+                class="btn btn-primary"
+              >
+                Submit enquiry
+              </button>
+            </div>
+          </section>
+        </form>
+
+        <!-- =============================================================== -->
+        <!-- STEP 3: CONFIRMATION                                            -->
+        <!-- =============================================================== -->
+        <section
+          id="confirmation-step"
+          data-testid="confirmation-step"
+          class="card confirm-card"
+          aria-labelledby="confirm-title"
+          hidden
+        >
+          <div class="success-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.2">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M8.5 12.5l2.5 2.5 4.8-5.2" />
+            </svg>
+          </div>
+
+          <h2 id="confirm-title">Enquiry submitted</h2>
+          <p class="muted">
+            Your flight compensation enquiry has been recorded locally for this demo simulation. No external request or email was sent.
+          </p>
+
+          <dl class="summary-list">
+            <div class="summary-row">
+              <dt>Reference number</dt>
+              <dd id="confirm-reference-id" data-testid="confirm-reference-id">—</dd>
+            </div>
+            <div class="summary-row">
+              <dt>Status</dt>
+              <dd>
+                <span class="status-pill pill-submitted" data-status="submitted">Submitted</span>
+              </dd>
+            </div>
+            <div class="summary-row">
+              <dt>Submitted at</dt>
+              <dd id="confirm-submitted-at" data-testid="confirm-submitted-at">—</dd>
+            </div>
+            <div class="summary-row">
+              <dt>Flight</dt>
+              <dd id="confirm-flight-summary" data-testid="confirm-flight-summary">—</dd>
+            </div>
+            <div class="summary-row">
+              <dt>Travel date</dt>
+              <dd id="confirm-travel-date" data-testid="confirm-travel-date">—</dd>
+            </div>
+            <div class="summary-row">
+              <dt>Route</dt>
+              <dd id="confirm-route" data-testid="confirm-route">—</dd>
+            </div>
+            <div class="summary-row">
+              <dt>Passenger</dt>
+              <dd id="confirm-passenger" data-testid="confirm-passenger">—</dd>
+            </div>
+            <div class="summary-row">
+              <dt>Additional information</dt>
+              <dd id="confirm-additional-info" data-testid="confirm-additional-info">—</dd>
+            </div>
+          </dl>
+
+          <div class="confirm-actions">
+            <button
+              type="button"
+              id="start-new-enquiry-btn"
+              data-testid="start-new-enquiry-btn"
+              class="btn btn-outline"
+            >
+              Start another enquiry
+            </button>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- How It Works -->
+    <section id="how-it-works" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>How FlyClaim works</h2>
+          <p class="muted">A straightforward, transparent process with no hidden fees or surprise add-ons.</p>
+        </div>
+
+        <div class="info-grid">
+          <article class="info-card">
+            <span class="info-step">Step 1</span>
+            <h3>Enter your flight details</h3>
+            <p>Provide your flight number, airline, travel date, route, and contact information.</p>
+          </article>
+          <article class="info-card">
+            <span class="info-step">Step 2</span>
+            <h3>Review before sending</h3>
+            <p>Verify every entry on a clear summary screen and edit anything before you submit.</p>
+          </article>
+          <article class="info-card">
+            <span class="info-step">Step 3</span>
+            <h3>Get a reference ID</h3>
+            <p>Receive an instant confirmation number stored safely in your browser for this demo.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>FlyClaim</strong>
+        <p class="muted small">Flight compensation enquiry mock site • VETO hackathon demo</p>
+      </div>
+      <p class="muted small">Local simulation only • Zero external tracking or network requests</p>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
