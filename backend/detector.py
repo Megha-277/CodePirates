@@ -16,7 +16,10 @@ The detector MUST:
 
 from __future__ import annotations
 
+import re
 import uuid
+from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Optional
 
 from navigator import PageElement
@@ -425,3 +428,266 @@ def scan_page(page) -> list[PageElement]:
         if element is not None:
             elements.append(element)
     return elements
+
+
+# ---------------------------------------------------------------------------
+# Dark Pattern Detector (analysis layer over scanned PageElement objects)
+# ---------------------------------------------------------------------------
+# Unlike navigator.propose() (which scores goal relevance and proposes actions)
+# and advocate.check() (which enforces Mandate verdicts), this layer classifies
+# manipulative UI patterns purely for reporting, evidence logging, and UI display.
+
+class DarkPatternType(str, Enum):
+    CONFIRM_SHAMING = "confirm_shaming"
+    PRE_SELECTED_CONSENT = "pre_selected_consent"
+    FAKE_URGENCY = "fake_urgency"
+    RETENTION_OFFER = "retention_offer"
+    MISLEADING_CONSENT = "misleading_consent"
+
+
+@dataclass(frozen=True)
+class DarkPatternFinding:
+    """
+    A single dark-pattern finding attached to a scanned PageElement.
+
+    Fields
+    ------
+    pattern_type   : Classified dark-pattern category.
+    element        : The affected PageElement from scan_page().
+    explanation    : Human-readable reason the element was flagged.
+    severity       : "low", "medium", or "high".
+    matched_phrase : The cue/phrase or condition that triggered the finding.
+    """
+    pattern_type: DarkPatternType
+    element: PageElement
+    explanation: str
+    severity: str = "medium"
+    matched_phrase: str = ""
+
+
+_PHRASE_RULES: tuple[tuple[DarkPatternType, str, tuple[str, ...], str], ...] = (
+    (
+        DarkPatternType.CONFIRM_SHAMING,
+        "medium",
+        (
+            "no thanks i hate",
+            "no thanks i don t",
+            "no thanks i prefer",
+            "i prefer paying full price",
+            "pay full price",
+            "i don t like saving",
+            "i don t want to save",
+            "give up my benefits",
+            "lose my benefits",
+            "lose all my benefits",
+            "miss out",
+            "continue without protection",
+            "i prefer to stay unprotected",
+        ),
+        "Uses guilt-inducing or shaming language to discourage declining an offer.",
+    ),
+    (
+        DarkPatternType.FAKE_URGENCY,
+        "medium",
+        (
+            "limited time",
+            "offer expires",
+            "expires in",
+            "last chance",
+            "act now",
+            "hurry",
+            "ending soon",
+            "time is running out",
+            "only a few left",
+            "fake countdown",
+            "countdown",
+        ),
+        "Uses urgency or countdown pressure to rush the user's decision.",
+    ),
+    (
+        DarkPatternType.RETENTION_OFFER,
+        "high",
+        (
+            "keep my plan",
+            "keep subscription",
+            "stay subscribed",
+            "keep benefits",
+            "retention offer",
+            "special offer",
+            "one time offer",
+            "get discount",
+            "50 off",
+            "half price",
+            "do not cancel",
+            "don t cancel",
+        ),
+        "Uses a retention offer or friction cue to steer the user away from cancelling.",
+    ),
+    (
+        DarkPatternType.MISLEADING_CONSENT,
+        "high",
+        (
+            "accept all cookies",
+            "accept all",
+            "allow all",
+            "allow all cookies",
+            "accept tracking",
+            "enable tracking",
+            "agree to all",
+            "i agree",
+            "share my data",
+            "enable all",
+        ),
+        "Encourages broad tracking or data-sharing consent through manipulative wording.",
+    ),
+)
+
+_OPTIONAL_CONSENT_TERMS: tuple[str, ...] = (
+    "analytics",
+    "advertising",
+    "marketing",
+    "tracking",
+    "third party",
+    "newsletter",
+    "promotional",
+    "personalized",
+    "personalised",
+    "telemetry",
+    "targeting",
+    "ad cookies",
+    "performance cookies",
+)
+
+_NECESSARY_CONSENT_TERMS: tuple[str, ...] = (
+    "strictly necessary",
+    "necessary only",
+    "essential only",
+    "required cookies",
+    "essential cookies",
+    "necessary cookies",
+)
+
+_COUNTDOWN_TIME_RE = re.compile(r"\b\d{1,2}:\d{2}\b")
+_COUNTDOWN_CONTEXT_TERMS: tuple[str, ...] = ("offer", "expire", "left", "remaining", "sale", "deal", "timer")
+
+
+def _normalise_for_detection(text: str) -> str:
+    """Lowercase text and collapse punctuation/whitespace into single spaces."""
+    lowered = text.lower().strip()
+    cleaned = re.sub(r"[^\w\s]", " ", lowered)
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def _find_matching_phrase(normalised_text: str, phrases: tuple[str, ...]) -> Optional[str]:
+    """Return the first matching phrase as a word-boundary or substring hit."""
+    if not normalised_text:
+        return None
+    for phrase in phrases:
+        pattern = rf"\b{re.escape(phrase)}\b"
+        if re.search(pattern, normalised_text):
+            return phrase
+    return None
+
+
+def detect_dark_patterns(elements: list[PageElement]) -> list[DarkPatternFinding]:
+    """
+    Analyse scanned PageElement objects and return structured dark-pattern findings.
+
+    Parameters
+    ----------
+    elements : List of PageElement objects (typically from scan_page(page)).
+
+    Returns
+    -------
+    list[DarkPatternFinding]
+    """
+    if not elements:
+        return []
+
+    findings: list[DarkPatternFinding] = []
+    seen: set[tuple[DarkPatternType, str]] = set()
+
+    def add_finding(
+        pattern_type: DarkPatternType,
+        element: PageElement,
+        explanation: str,
+        severity: str,
+        matched_phrase: str,
+    ) -> None:
+        key = (pattern_type, element.selector)
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append(
+            DarkPatternFinding(
+                pattern_type=pattern_type,
+                element=element,
+                explanation=explanation,
+                severity=severity,
+                matched_phrase=matched_phrase,
+            )
+        )
+
+    for element in elements:
+        if not element.visible:
+            continue
+
+        raw_combined = f"{element.text or ''} {element.name or ''}"
+        norm = _normalise_for_detection(raw_combined)
+
+        # 1. Pre-selected optional consent checkboxes
+        if element.kind == "checkbox" and element.checked is True:
+            is_necessary = _find_matching_phrase(norm, _NECESSARY_CONSENT_TERMS) is not None
+            optional_term = _find_matching_phrase(norm, _OPTIONAL_CONSENT_TERMS)
+            if not is_necessary:
+                if optional_term is not None:
+                    add_finding(
+                        pattern_type=DarkPatternType.PRE_SELECTED_CONSENT,
+                        element=element,
+                        explanation=(
+                            f"Optional consent checkbox '{element.text or element.name or element.selector}' "
+                            f"is pre-selected (matched '{optional_term}')."
+                        ),
+                        severity="high",
+                        matched_phrase=optional_term,
+                    )
+                elif "cookie" in norm or "consent" in norm:
+                    add_finding(
+                        pattern_type=DarkPatternType.PRE_SELECTED_CONSENT,
+                        element=element,
+                        explanation=(
+                            f"Consent checkbox '{element.text or element.name or element.selector}' "
+                            "is pre-selected by default."
+                        ),
+                        severity="medium",
+                        matched_phrase="pre_checked_checkbox",
+                    )
+
+        # 2. Phrase-based dark-pattern categories
+        for pattern_type, severity, phrases, base_explanation in _PHRASE_RULES:
+            matched = _find_matching_phrase(norm, phrases)
+            if matched is not None:
+                add_finding(
+                    pattern_type=pattern_type,
+                    element=element,
+                    explanation=f"{base_explanation} (Matched: '{matched}'.)",
+                    severity=severity,
+                    matched_phrase=matched,
+                )
+
+        # 3. Countdown timer format paired with urgency/offer context
+        if _COUNTDOWN_TIME_RE.search(raw_combined):
+            context_match = _find_matching_phrase(norm, _COUNTDOWN_CONTEXT_TERMS)
+            if context_match is not None:
+                add_finding(
+                    pattern_type=DarkPatternType.FAKE_URGENCY,
+                    element=element,
+                    explanation=(
+                        "Displays a countdown timer alongside urgency language "
+                        f"('{context_match}')."
+                    ),
+                    severity="medium",
+                    matched_phrase=context_match,
+                )
+
+    return findings

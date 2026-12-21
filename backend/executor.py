@@ -1,20 +1,20 @@
 """
 executor.py — VETO Member 2
 
-Performs approved browser actions through Playwright.
+Performs approved browser actions through Playwright (sync API).
 
 Pipeline position
 -----------------
   Mandate → Navigator → Advocate → **Executor** → Verifier → Recorder
 
-The Executor is the only component that touches the browser.  It accepts
+The Executor is the only component that touches the browser. It accepts
 exactly one kind of input: an AdvocateDecision whose verdict is ALLOW.
 Everything else is rejected before any browser interaction occurs.
 
 Candidate registry
 ------------------
 Before executing, the Executor verifies that the candidate element is still
-the same element that was scanned and approved.  It does this through a
+the same element that was scanned and approved. It does this through a
 per-scan registry:
 
     register_scan(elements: list[PageElement]) -> None
@@ -25,7 +25,7 @@ per-scan registry:
         Looks up the candidate from the registry.
         Re-validates it against the live page before acting.
 
-The registry is an in-process dict.  Member 3 owns the session lifecycle
+The registry is an in-process dict. Member 3 owns the session lifecycle
 and must call register_scan() after each scan_page() call, and clear_scan()
 after the scan is no longer needed (e.g. page navigation).
 
@@ -37,8 +37,8 @@ The pipeline treats StaleElementError the same as BLOCK: log it, do not
 retry automatically, surface it to the user.
 
 Chromium launch (not in this file)
------------------------------------
-Member 3 owns browser/page lifecycle.  The only requirement from this file:
+------------------------------------
+Member 3 owns browser/page lifecycle. The only requirement from this file:
 launch Chromium with headless=True and args=["--no-sandbox",
 "--disable-setuid-sandbox"] so it runs correctly inside a container.
 """
@@ -46,7 +46,8 @@ launch Chromium with headless=True and args=["--no-sandbox",
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any, Optional
 
 from advocate import AdvocateDecision, Verdict
 from navigator import PageElement
@@ -94,6 +95,30 @@ class StaleElementError(RuntimeError):
     The pipeline must treat StaleElementError as a hard stop — not retried,
     not resolved with a different selector.
     """
+
+
+# ---------------------------------------------------------------------------
+# Action kind vocabulary
+# ---------------------------------------------------------------------------
+
+_SUPPORTED_KINDS: frozenset[str] = frozenset({
+    "click",
+    "navigate",
+    "check",
+    "uncheck",
+    "fill_field",
+    "submit_form",
+    "submit_cancellation",
+})
+
+# Kinds that are explicitly forbidden from execution — arriving here means
+# a safety gap upstream; raise ValueError immediately.
+_NON_EXECUTABLE_KINDS: frozenset[str] = frozenset({
+    "accept_tracking",
+    "accept_retention_offer",
+    "delete_account",
+    "unknown",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -170,27 +195,14 @@ def _validate_candidate(proposal, page) -> None:
     3. Visibility — element must be visible.
     4. Enabled state — element must not be disabled.
     5. Accessible name — must match the registered text (case-insensitive,
-       whitespace-normalised). An empty registered text is not checked
-       (defensive: some elements have no accessible name).
-    6. Kind consistency — the element's tag/role must be consistent with
-       the registered kind.  Checked via Playwright's tag name rather than
-       re-running the full DOM classification.
+       whitespace-normalised). An empty registered text is not checked.
+    6. Kind consistency — the element's tag/role must match the registered kind.
 
-    Parameters
-    ----------
-    proposal : ActionProposal from the AdvocateDecision.
-    page     : Live Playwright Page object.
-
-    Raises
-    ------
-    StaleElementError on any mismatch.
+    Raises StaleElementError on any mismatch.
     """
-    # 1. Registry lookup
     registered = _lookup_candidate(proposal.scan_id, proposal.candidate_id)
-
     sel = proposal.selector
 
-    # 2. Selector uniqueness
     locator = page.locator(sel)
     count = locator.count()
     if count == 0:
@@ -204,22 +216,18 @@ def _validate_candidate(proposal, page) -> None:
             "The page structure has changed since the scan."
         )
 
-    # 3. Visibility
     if not locator.is_visible():
         raise StaleElementError(
             f"Element {sel!r} is no longer visible."
         )
 
-    # 4. Enabled state
     if not locator.is_enabled():
         raise StaleElementError(
             f"Element {sel!r} is disabled."
         )
 
-    # 5. Accessible name consistency
     registered_text = registered.text.strip().lower()
     if registered_text:
-        # Use inner_text as the best available accessible name proxy
         try:
             live_text = (locator.inner_text() or "").strip().lower()
         except Exception:
@@ -231,7 +239,6 @@ def _validate_candidate(proposal, page) -> None:
                 "The page may have been modified since the scan."
             )
 
-    # 6. Kind consistency — tag name check
     registered_kind = registered.kind
     try:
         tag = locator.evaluate("el => el.tagName.toLowerCase()")
@@ -253,19 +260,47 @@ def _validate_candidate(proposal, page) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# Supported action kinds
-# ---------------------------------------------------------------------------
+def _validate_live_only(sel: str, page) -> None:
+    """
+    Minimal validation for proposals without scanner-generated IDs.
 
-_SUPPORTED_KINDS: frozenset[str] = frozenset({
-    "click",
-    "navigate",
-    "check",
-    "uncheck",
-    "fill_field",
-    "submit_form",
-    "submit_cancellation",
-})
+    Used when candidate_id / scan_id are empty strings (e.g. proposals
+    constructed manually in tests). Checks selector uniqueness, visibility
+    and enabled state only — no registry lookup, no accessible-name check.
+
+    Raises StaleElementError on any failure.
+    """
+    locator = page.locator(sel)
+    count = locator.count()
+    if count == 0:
+        raise StaleElementError(f"Selector {sel!r} matched 0 elements.")
+    if count > 1:
+        raise StaleElementError(f"Selector {sel!r} matched {count} elements.")
+    if not locator.is_visible():
+        raise StaleElementError(f"Element {sel!r} is not visible.")
+    if not locator.is_enabled():
+        raise StaleElementError(f"Element {sel!r} is disabled.")
+
+
+def _capture_snapshot(page, proposal) -> dict:
+    """Capture a best-effort JSON-serialisable snapshot of the page state."""
+    snapshot: dict[str, Any] = {
+        "timestamp":   datetime.now(timezone.utc).isoformat(),
+        "url":         "",
+        "title":       "",
+        "action_kind": proposal.kind,
+        "selector":    proposal.selector,
+    }
+    if page is not None:
+        try:
+            snapshot["url"] = page.url or ""
+        except Exception:
+            pass
+        try:
+            snapshot["title"] = page.title()
+        except Exception:
+            pass
+    return snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -290,16 +325,16 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
     Raises
     ------
     ValueError        : If decision.verdict is not ALLOW.
-    StaleElementError : If the candidate fails any re-validation check.
     ValueError        : If the action kind is not supported.
+    StaleElementError : If the candidate fails any re-validation check.
 
     Safety invariants
     -----------------
     - Only ALLOW verdicts reach the browser.
     - The candidate element is re-validated before every action.
     - Stale candidates are never re-resolved by text or alternative selector.
-    - navigate kind never invents a URL — it performs a click on the link.
-    - fill_field uses proposal.value; empty string is used if value is None.
+    - navigate kind performs a click on the link — never invents a URL.
+    - fill_field uses proposal.value; empty string used if value is None.
     - No arbitrary browser commands or LLM-generated selectors.
     """
 
@@ -328,6 +363,11 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
     # ------------------------------------------------------------------
     # Guard: supported action kinds only
     # ------------------------------------------------------------------
+    if kind in _NON_EXECUTABLE_KINDS:
+        raise ValueError(
+            f"Executor refuses to execute forbidden kind {kind!r}. "
+            "This kind must have been blocked by the Advocate."
+        )
     if kind not in _SUPPORTED_KINDS:
         raise ValueError(
             f"Executor does not support action kind {kind!r}. "
@@ -336,25 +376,18 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
 
     # ------------------------------------------------------------------
     # Candidate re-validation
-    # Raises StaleElementError on any mismatch — never continues.
-    # Skipped when candidate_id is empty (legacy / test proposals without
-    # scanner-generated IDs; the guard still fires for the page checks
-    # via _validate_without_registry).
     # ------------------------------------------------------------------
     if proposal.candidate_id and proposal.scan_id:
         _validate_candidate(proposal, page)
     else:
-        # No registry entry — still validate selector uniqueness,
-        # visibility and enabled state directly on the page.
         _validate_live_only(sel, page)
 
     # ------------------------------------------------------------------
     # Action dispatch
     # ------------------------------------------------------------------
     try:
-        if kind in ("click", "navigate"):
-            # navigate: the element IS a link; we click it.
-            # We never invent a destination URL.
+        if kind in ("click", "navigate", "submit_form", "submit_cancellation"):
+            # navigate: click the link — never invent a destination URL.
             page.click(sel)
 
         elif kind == "check":
@@ -366,62 +399,17 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
         elif kind == "fill_field":
             page.fill(sel, proposal.value or "")
 
-        elif kind in ("submit_form", "submit_cancellation"):
-            # Both are button clicks that submit or confirm.
-            page.click(sel)
-
     except StaleElementError:
-        raise  # Re-raise without wrapping
+        raise
     except Exception as exc:
         return ExecutionResult(
             success=False,
             message=f"Browser action {kind!r} on {sel!r} failed: {exc}",
+            snapshot=_capture_snapshot(page, proposal),
         )
-
-    # ------------------------------------------------------------------
-    # Capture snapshot
-    # ------------------------------------------------------------------
-    try:
-        snapshot = {
-            "url":   page.url,
-            "title": page.title(),
-        }
-    except Exception:
-        snapshot = {}
 
     return ExecutionResult(
         success=True,
         message=f"Action {kind!r} on {sel!r} ({proposal.target!r}) completed.",
-        snapshot=snapshot,
+        snapshot=_capture_snapshot(page, proposal),
     )
-
-
-def _validate_live_only(sel: str, page) -> None:
-    """
-    Minimal validation for proposals without scanner-generated IDs.
-
-    Used when candidate_id / scan_id are empty strings (e.g. proposals
-    constructed manually in tests or by the LLM navigator before ID
-    propagation is wired).  Checks selector uniqueness, visibility and
-    enabled state only — no registry lookup, no accessible-name check.
-
-    Raises StaleElementError on any failure.
-    """
-    locator = page.locator(sel)
-    count = locator.count()
-    if count == 0:
-        raise StaleElementError(
-            f"Selector {sel!r} matched 0 elements."
-        )
-    if count > 1:
-        raise StaleElementError(
-            f"Selector {sel!r} matched {count} elements."
-        )
-    if not locator.is_visible():
-        raise StaleElementError(
-            f"Element {sel!r} is not visible."
-        )
-    if not locator.is_enabled():
-        raise StaleElementError(
-            f"Element {sel!r} is disabled."
-        )
