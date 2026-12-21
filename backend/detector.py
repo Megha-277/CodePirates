@@ -16,9 +16,10 @@ The detector MUST:
 
 from __future__ import annotations
 
+import re
+import uuid
 from dataclasses import dataclass
 from enum import Enum
-import re
 from typing import Any, Optional
 
 from navigator import PageElement
@@ -346,8 +347,16 @@ _SCAN_SCRIPT = r"""
 """
 
 
-def _build_element(raw: Any) -> Optional[PageElement]:
-    """Convert a raw DOM record dict into a validated PageElement."""
+def _build_element(raw: Any, scan_id: str) -> Optional[PageElement]:
+    """Convert a raw DOM record dict into a validated PageElement.
+
+    Parameters
+    ----------
+    raw     : Dict produced by the JS scan script inside the browser.
+    scan_id : UUID string shared by every element in the same scan_page() call.
+              Attached to the returned PageElement so the Executor can verify
+              that a candidate belongs to the current scan session.
+    """
     if not isinstance(raw, dict):
         return None
 
@@ -381,6 +390,8 @@ def _build_element(raw: Any) -> Optional[PageElement]:
         name=name,
         checked=checked,
         visible=True,
+        candidate_id=str(uuid.uuid4()),
+        scan_id=scan_id,
     )
 
 
@@ -388,6 +399,11 @@ def scan_page(page) -> list[PageElement]:
     """
     Inspect the current browser page and return all visible, interactable
     elements as PageElement objects.
+
+    Each element receives a unique candidate_id (UUID).  All elements
+    returned from a single call share the same scan_id (UUID), which
+    identifies this scan session.  The Executor uses both IDs to verify
+    that it is acting on the exact element that was scanned and approved.
 
     Parameters
     ----------
@@ -400,13 +416,15 @@ def scan_page(page) -> list[PageElement]:
     if page is None:
         raise ValueError("page must not be None")
 
+    scan_id = str(uuid.uuid4())
+
     raw_elements = page.evaluate(_SCAN_SCRIPT)
     if not isinstance(raw_elements, list):
         return []
 
     elements: list[PageElement] = []
     for raw in raw_elements:
-        element = _build_element(raw)
+        element = _build_element(raw, scan_id)
         if element is not None:
             elements.append(element)
     return elements

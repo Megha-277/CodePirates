@@ -1,55 +1,61 @@
 """
 executor.py — VETO Member 2
 
-Performs approved browser actions through Playwright (async API).
+Performs approved browser actions through Playwright (sync API).
 
-Contract
---------
-async def execute(decision: AdvocateDecision, page: Page) -> ExecutionResult
+Pipeline position
+-----------------
+  Mandate → Navigator → Advocate → **Executor** → Verifier → Recorder
 
-The Executor MUST:
-- Accept `decision` as the first argument and Playwright `page` as the second.
-- Execute browser actions strictly on the supplied `page` (never launch a browser
-  or create a new page).
-- Only accept decisions with verdict == Verdict.ALLOW.
-- Raise ValueError if called with BLOCK or REQUEST_APPROVAL.
-- Return an ExecutionResult with success, a clear human-readable message, and a
-  JSON-serialisable post-action snapshot.
+The Executor is the only component that touches the browser. It accepts
+exactly one kind of input: an AdvocateDecision whose verdict is ALLOW.
+Everything else is rejected before any browser interaction occurs.
+
+Candidate registry
+------------------
+Before executing, the Executor verifies that the candidate element is still
+the same element that was scanned and approved. It does this through a
+per-scan registry:
+
+    register_scan(elements: list[PageElement]) -> None
+        Called by Member 3's pipeline immediately after scan_page().
+        Stores every element keyed by (scan_id, candidate_id).
+
+    execute(decision: AdvocateDecision, page) -> ExecutionResult
+        Looks up the candidate from the registry.
+        Re-validates it against the live page before acting.
+
+The registry is an in-process dict. Member 3 owns the session lifecycle
+and must call register_scan() after each scan_page() call, and clear_scan()
+after the scan is no longer needed (e.g. page navigation).
+
+Stale candidate handling
+------------------------
+If any re-validation check fails, StaleElementError is raised immediately.
+There is no retry, no text-based re-resolution, and no fallback selector.
+The pipeline treats StaleElementError the same as BLOCK: log it, do not
+retry automatically, surface it to the user.
+
+Chromium launch (not in this file)
+------------------------------------
+Member 3 owns browser/page lifecycle. The only requirement from this file:
+launch Chromium with headless=True and args=["--no-sandbox",
+"--disable-setuid-sandbox"] so it runs correctly inside a container.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import Page
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-
 from advocate import AdvocateDecision, Verdict
-from navigator import ActionProposal
+from navigator import PageElement
 
 
-DEFAULT_TIMEOUT_MS = 5000
-
-_EXECUTABLE_KINDS: frozenset[str] = frozenset({
-    "click",
-    "navigate",
-    "fill_field",
-    "check",
-    "uncheck",
-    "submit_form",
-    "submit_cancellation",
-})
-
-_NON_EXECUTABLE_KINDS: frozenset[str] = frozenset({
-    "accept_tracking",
-    "accept_retention_offer",
-    "delete_account",
-    "unknown",
-})
-
+# ---------------------------------------------------------------------------
+# Result type
+# ---------------------------------------------------------------------------
 
 @dataclass
 class ExecutionResult:
@@ -60,257 +66,358 @@ class ExecutionResult:
     ------
     success  : True if the browser action completed without error.
     message  : Human-readable outcome description.
-    snapshot : Optional page state after action (e.g. current URL, page title).
+    snapshot : Optional page state captured after the action
+               (e.g. {"url": ..., "title": ...}).  Set by the Executor;
+               read by the Verifier and Recorder.
     """
-    success: bool
-    message: str
-    snapshot: dict = None  # type: ignore[assignment]
+    success:  bool
+    message:  str
+    snapshot: dict = field(default_factory=dict)
 
 
-async def _capture_snapshot(
-    page: Optional[Page],
-    proposal: ActionProposal,
-    extra: Optional[dict[str, Any]] = None,
-) -> dict[str, Any]:
-    """Capture a best-effort, JSON-serialisable snapshot of the page state."""
-    snapshot: dict[str, Any] = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "url": "",
-        "title": "",
-        "action_kind": proposal.kind,
-        "selector": proposal.selector,
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+class StaleElementError(RuntimeError):
+    """
+    Raised when the candidate element can no longer be safely acted on.
+
+    Causes (any one is sufficient to raise):
+    - candidate_id not found in the registry for the given scan_id
+    - scan_id mismatch between the proposal and the registry
+    - selector matches 0 or more than 1 live element
+    - live element is not visible
+    - live element is not enabled
+    - live element's accessible name has changed since the scan
+    - live element's kind has changed since the scan
+
+    The pipeline must treat StaleElementError as a hard stop — not retried,
+    not resolved with a different selector.
+    """
+
+
+# ---------------------------------------------------------------------------
+# Action kind vocabulary
+# ---------------------------------------------------------------------------
+
+_SUPPORTED_KINDS: frozenset[str] = frozenset({
+    "click",
+    "navigate",
+    "check",
+    "uncheck",
+    "fill_field",
+    "submit_form",
+    "submit_cancellation",
+})
+
+# Kinds that are explicitly forbidden from execution — arriving here means
+# a safety gap upstream; raise ValueError immediately.
+_NON_EXECUTABLE_KINDS: frozenset[str] = frozenset({
+    "accept_tracking",
+    "accept_retention_offer",
+    "delete_account",
+    "unknown",
+})
+
+
+# ---------------------------------------------------------------------------
+# Candidate registry
+# ---------------------------------------------------------------------------
+
+# Maps (scan_id, candidate_id) → PageElement
+# Populated by register_scan(); cleared by clear_scan().
+_registry: dict[tuple[str, str], PageElement] = {}
+
+
+def register_scan(elements: list[PageElement]) -> None:
+    """
+    Register all elements from a completed scan_page() call.
+
+    Call this immediately after scan_page() returns, before passing the
+    resulting proposals to propose() / advocate.check() / execute().
+
+    Elements with empty candidate_id or scan_id are silently skipped
+    (they were constructed outside the scanner, e.g. in tests).
+
+    Parameters
+    ----------
+    elements : The list returned by detector.scan_page().
+    """
+    for elem in elements:
+        if elem.candidate_id and elem.scan_id:
+            _registry[(elem.scan_id, elem.candidate_id)] = elem
+
+
+def clear_scan(scan_id: str) -> None:
+    """
+    Remove all registry entries for a given scan_id.
+
+    Call this when the page navigates or when the session ends so stale
+    entries do not accumulate in long-running processes.
+
+    Parameters
+    ----------
+    scan_id : The scan_id shared by all elements from one scan_page() call.
+    """
+    stale = [k for k in _registry if k[0] == scan_id]
+    for k in stale:
+        del _registry[k]
+
+
+def _lookup_candidate(scan_id: str, candidate_id: str) -> PageElement:
+    """
+    Retrieve the registered PageElement for (scan_id, candidate_id).
+
+    Raises StaleElementError if the entry is not found.
+    """
+    key = (scan_id, candidate_id)
+    if key not in _registry:
+        raise StaleElementError(
+            f"Candidate not found in registry: scan_id={scan_id!r}, "
+            f"candidate_id={candidate_id!r}. "
+            "The scan may have been cleared or the IDs do not match."
+        )
+    return _registry[key]
+
+
+# ---------------------------------------------------------------------------
+# Re-validation helpers
+# ---------------------------------------------------------------------------
+
+def _validate_candidate(proposal, page) -> None:
+    """
+    Confirm the live page element still matches the registered candidate.
+
+    Checks (in order):
+    1. Registry lookup — raises StaleElementError if candidate not found.
+    2. Selector uniqueness — exactly one element must match.
+    3. Visibility — element must be visible.
+    4. Enabled state — element must not be disabled.
+    5. Accessible name — must match the registered text (case-insensitive,
+       whitespace-normalised). An empty registered text is not checked.
+    6. Kind consistency — the element's tag/role must match the registered kind.
+
+    Raises StaleElementError on any mismatch.
+    """
+    registered = _lookup_candidate(proposal.scan_id, proposal.candidate_id)
+    sel = proposal.selector
+
+    locator = page.locator(sel)
+    count = locator.count()
+    if count == 0:
+        raise StaleElementError(
+            f"Selector {sel!r} matched 0 elements. "
+            "The element may have been removed from the page."
+        )
+    if count > 1:
+        raise StaleElementError(
+            f"Selector {sel!r} matched {count} elements. "
+            "The page structure has changed since the scan."
+        )
+
+    if not locator.is_visible():
+        raise StaleElementError(
+            f"Element {sel!r} is no longer visible."
+        )
+
+    if not locator.is_enabled():
+        raise StaleElementError(
+            f"Element {sel!r} is disabled."
+        )
+
+    registered_text = registered.text.strip().lower()
+    if registered_text:
+        try:
+            live_text = (locator.inner_text() or "").strip().lower()
+        except Exception:
+            live_text = ""
+        if live_text and live_text != registered_text:
+            raise StaleElementError(
+                f"Element {sel!r} accessible name changed: "
+                f"registered={registered.text!r}, live={live_text!r}. "
+                "The page may have been modified since the scan."
+            )
+
+    registered_kind = registered.kind
+    try:
+        tag = locator.evaluate("el => el.tagName.toLowerCase()")
+    except Exception:
+        tag = ""
+
+    _TAG_TO_KINDS: dict[str, set[str]] = {
+        "button":   {"button"},
+        "a":        {"link"},
+        "input":    {"button", "checkbox", "input"},
+        "textarea": {"textarea"},
+        "select":   {"select"},
     }
+    allowed_kinds = _TAG_TO_KINDS.get(tag, set())
+    if allowed_kinds and registered_kind not in allowed_kinds:
+        raise StaleElementError(
+            f"Element {sel!r} tag is <{tag}> but registered kind is "
+            f"{registered_kind!r}. The element identity has changed."
+        )
 
+
+def _validate_live_only(sel: str, page) -> None:
+    """
+    Minimal validation for proposals without scanner-generated IDs.
+
+    Used when candidate_id / scan_id are empty strings (e.g. proposals
+    constructed manually in tests). Checks selector uniqueness, visibility
+    and enabled state only — no registry lookup, no accessible-name check.
+
+    Raises StaleElementError on any failure.
+    """
+    locator = page.locator(sel)
+    count = locator.count()
+    if count == 0:
+        raise StaleElementError(f"Selector {sel!r} matched 0 elements.")
+    if count > 1:
+        raise StaleElementError(f"Selector {sel!r} matched {count} elements.")
+    if not locator.is_visible():
+        raise StaleElementError(f"Element {sel!r} is not visible.")
+    if not locator.is_enabled():
+        raise StaleElementError(f"Element {sel!r} is disabled.")
+
+
+def _capture_snapshot(page, proposal) -> dict:
+    """Capture a best-effort JSON-serialisable snapshot of the page state."""
+    snapshot: dict[str, Any] = {
+        "timestamp":   datetime.now(timezone.utc).isoformat(),
+        "url":         "",
+        "title":       "",
+        "action_kind": proposal.kind,
+        "selector":    proposal.selector,
+    }
     if page is not None:
         try:
             snapshot["url"] = page.url or ""
         except Exception:
-            snapshot["url"] = ""
-
+            pass
         try:
-            snapshot["title"] = await page.title()
+            snapshot["title"] = page.title()
         except Exception:
-            snapshot["title"] = ""
-
-        if isinstance(proposal.selector, str) and proposal.selector.strip():
-            try:
-                snapshot["element_still_present"] = (
-                    await page.locator(proposal.selector).count() > 0
-                )
-            except Exception:
-                snapshot["element_still_present"] = False
-
-    if extra:
-        snapshot.update(extra)
-
+            pass
     return snapshot
 
 
-async def execute(decision: AdvocateDecision, page: Page) -> ExecutionResult:
+# ---------------------------------------------------------------------------
+# Public interface
+# ---------------------------------------------------------------------------
+
+def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
     """
-    Carry out the browser action described in decision.proposal on the supplied
-    Playwright async Page.
+    Carry out the browser action described in decision.proposal.
 
     Parameters
     ----------
-    decision : An AdvocateDecision with verdict == Verdict.ALLOW.
-    page     : Active Playwright async Page object.
-
-    Raises
-    ------
-    ValueError : If decision.verdict is not Verdict.ALLOW.
+    decision : An AdvocateDecision with verdict == ALLOW.
+    page     : A live Playwright Page object (sync API).
+               Member 3's pipeline passes this; the Executor does not
+               own the browser or page lifecycle.
 
     Returns
     -------
-    ExecutionResult
+    ExecutionResult with success=True if the action completed without error.
+
+    Raises
+    ------
+    ValueError        : If decision.verdict is not ALLOW.
+    ValueError        : If the action kind is not supported.
+    StaleElementError : If the candidate fails any re-validation check.
+
+    Safety invariants
+    -----------------
+    - Only ALLOW verdicts reach the browser.
+    - The candidate element is re-validated before every action.
+    - Stale candidates are never re-resolved by text or alternative selector.
+    - navigate kind performs a click on the link — never invents a URL.
+    - fill_field uses proposal.value; empty string used if value is None.
+    - No arbitrary browser commands or LLM-generated selectors.
     """
+
+    # ------------------------------------------------------------------
+    # Guard: only ALLOW reaches the browser
+    # ------------------------------------------------------------------
     if decision.verdict != Verdict.ALLOW:
         raise ValueError(
-            f"Executor received a non-ALLOW decision ({decision.verdict}). "
-            "Only ALLOW decisions may be executed."
+            f"Executor received a non-ALLOW decision ({decision.verdict!r}). "
+            "Only ALLOW decisions may be executed. "
+            "BLOCK and REQUEST_APPROVAL must never reach the Executor."
         )
 
-    proposal = decision.proposal
-    kind = proposal.kind
-    target = proposal.target or proposal.selector or kind
-    selector = proposal.selector
-
+    # ------------------------------------------------------------------
+    # Guard: page is required for ALLOW decisions
+    # ------------------------------------------------------------------
     if page is None:
         return ExecutionResult(
             success=False,
-            message="Cannot execute action: no active Playwright page was supplied.",
-            snapshot=await _capture_snapshot(None, proposal),
+            message="execute() requires a Playwright Page object for ALLOW decisions.",
+            snapshot={
+                "timestamp":   datetime.now(timezone.utc).isoformat(),
+                "url":         "",
+                "title":       "",
+                "action_kind": decision.proposal.kind,
+                "selector":    decision.proposal.selector,
+            },
         )
 
+    proposal = decision.proposal
+    kind     = proposal.kind
+    sel      = proposal.selector
+
+    # ------------------------------------------------------------------
+    # Guard: supported action kinds only
+    # ------------------------------------------------------------------
     if kind in _NON_EXECUTABLE_KINDS:
-        return ExecutionResult(
-            success=False,
-            message=(
-                f"Refused to execute non-executable action kind '{kind}' "
-                f"on '{target}'."
-            ),
-            snapshot=await _capture_snapshot(page, proposal),
+        raise ValueError(
+            f"Executor refuses to execute forbidden kind {kind!r}. "
+            "This kind must have been blocked by the Advocate."
+        )
+    if kind not in _SUPPORTED_KINDS:
+        raise ValueError(
+            f"Executor does not support action kind {kind!r}. "
+            f"Supported kinds: {sorted(_SUPPORTED_KINDS)}."
         )
 
-    if kind not in _EXECUTABLE_KINDS:
-        return ExecutionResult(
-            success=False,
-            message=f"Unsupported action kind '{kind}' on '{target}'.",
-            snapshot=await _capture_snapshot(page, proposal),
-        )
+    # ------------------------------------------------------------------
+    # Candidate re-validation
+    # ------------------------------------------------------------------
+    if proposal.candidate_id and proposal.scan_id:
+        _validate_candidate(proposal, page)
+    else:
+        _validate_live_only(sel, page)
 
-    if not isinstance(selector, str) or not selector.strip():
-        return ExecutionResult(
-            success=False,
-            message=f"Cannot execute '{kind}' on '{target}': selector is missing.",
-            snapshot=await _capture_snapshot(page, proposal),
-        )
-
+    # ------------------------------------------------------------------
+    # Action dispatch
+    # ------------------------------------------------------------------
     try:
-        locator = page.locator(selector)
-        match_count = await locator.count()
-
-        if match_count == 0:
-            return ExecutionResult(
-                success=False,
-                message=(
-                    f"Element not found for '{kind}' on '{target}' "
-                    f"(selector: '{selector}')."
-                ),
-                snapshot=await _capture_snapshot(page, proposal),
-            )
-
-        if match_count > 1:
-            return ExecutionResult(
-                success=False,
-                message=(
-                    f"Ambiguous selector '{selector}' matched {match_count} elements "
-                    f"for '{kind}' on '{target}'. Refusing to act."
-                ),
-                snapshot=await _capture_snapshot(page, proposal),
-            )
-
         if kind in ("click", "navigate", "submit_form", "submit_cancellation"):
-            await locator.click(timeout=DEFAULT_TIMEOUT_MS)
-            messages = {
-                "click": f"Clicked '{target}'.",
-                "navigate": f"Navigated via '{target}'.",
-                "submit_form": f"Submitted form using '{target}'.",
-                "submit_cancellation": f"Executed cancellation confirmation on '{target}'.",
-            }
-            return ExecutionResult(
-                success=True,
-                message=messages[kind],
-                snapshot=await _capture_snapshot(page, proposal),
-            )
+            # navigate: click the link — never invent a destination URL.
+            page.click(sel)
 
-        if kind == "fill_field":
-            if proposal.value is None:
-                return ExecutionResult(
-                    success=False,
-                    message=(
-                        f"Cannot execute 'fill_field' on '{target}': "
-                        "proposal.value is None."
-                    ),
-                    snapshot=await _capture_snapshot(
-                        page, proposal, {"value_applied": False}
-                    ),
-                )
+        elif kind == "check":
+            page.check(sel)
 
-            tag = await locator.evaluate("el => el.tagName.toLowerCase()")
-            value_str = str(proposal.value)
+        elif kind == "uncheck":
+            page.uncheck(sel)
 
-            if tag == "select":
-                await locator.select_option(value_str, timeout=DEFAULT_TIMEOUT_MS)
-            elif tag in ("input", "textarea"):
-                await locator.fill(value_str, timeout=DEFAULT_TIMEOUT_MS)
-            else:
-                return ExecutionResult(
-                    success=False,
-                    message=(
-                        f"Cannot execute 'fill_field' on '{target}': "
-                        f"unsupported element <{tag}>."
-                    ),
-                    snapshot=await _capture_snapshot(
-                        page, proposal, {"value_applied": False}
-                    ),
-                )
+        elif kind == "fill_field":
+            page.fill(sel, proposal.value or "")
 
-            return ExecutionResult(
-                success=True,
-                message=f"Filled field '{target}'.",
-                snapshot=await _capture_snapshot(
-                    page, proposal, {"value_applied": True}
-                ),
-            )
-
-        # check / uncheck
-        elem_info = await locator.evaluate(
-            """el => ({
-                tag: el.tagName.toLowerCase(),
-                type: (el.getAttribute('type') || '').toLowerCase(),
-                role: (el.getAttribute('role') || '').toLowerCase(),
-                ariaChecked: (el.getAttribute('aria-checked') || '').toLowerCase()
-            })"""
-        )
-
-        is_native_checkbox = (
-            elem_info["tag"] == "input" and elem_info["type"] == "checkbox"
-        )
-        is_aria_checkbox = elem_info["role"] == "checkbox"
-
-        if is_native_checkbox:
-            if kind == "check":
-                await locator.check(timeout=DEFAULT_TIMEOUT_MS)
-                message = f"Checked '{target}'."
-            else:
-                await locator.uncheck(timeout=DEFAULT_TIMEOUT_MS)
-                message = f"Unchecked '{target}'."
-            checked_after = await locator.is_checked()
-        elif is_aria_checkbox:
-            currently_checked = elem_info["ariaChecked"] == "true"
-            if kind == "check":
-                if not currently_checked:
-                    await locator.click(timeout=DEFAULT_TIMEOUT_MS)
-                message = f"Checked '{target}'."
-            else:
-                if currently_checked:
-                    await locator.click(timeout=DEFAULT_TIMEOUT_MS)
-                message = f"Unchecked '{target}'."
-            aria_after = (await locator.get_attribute("aria-checked") or "").lower()
-            checked_after = aria_after == "true"
-        else:
-            return ExecutionResult(
-                success=False,
-                message=(
-                    f"Cannot execute '{kind}' on '{target}': "
-                    f"element <{elem_info['tag']}> is not a checkbox."
-                ),
-                snapshot=await _capture_snapshot(page, proposal),
-            )
-
-        return ExecutionResult(
-            success=True,
-            message=message,
-            snapshot=await _capture_snapshot(
-                page, proposal, {"checked_after": checked_after}
-            ),
-        )
-
-    except PlaywrightTimeoutError:
+    except StaleElementError:
+        raise
+    except Exception as exc:
         return ExecutionResult(
             success=False,
-            message=(
-                f"Timed out while executing '{kind}' on '{target}' "
-                f"(selector: '{selector}')."
-            ),
-            snapshot=await _capture_snapshot(page, proposal),
+            message=f"Browser action {kind!r} on {sel!r} failed: {exc}",
+            snapshot=_capture_snapshot(page, proposal),
         )
-    except PlaywrightError as exc:
-        return ExecutionResult(
-            success=False,
-            message=(
-                f"Browser error while executing '{kind}' on '{target}': {exc}"
-            ),
-            snapshot=await _capture_snapshot(page, proposal),
-        )
+
+    return ExecutionResult(
+        success=True,
+        message=f"Action {kind!r} on {sel!r} ({proposal.target!r}) completed.",
+        snapshot=_capture_snapshot(page, proposal),
+    )
