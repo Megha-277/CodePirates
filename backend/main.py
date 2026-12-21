@@ -15,6 +15,7 @@ import asyncio
 import functools
 import http.server
 import json
+import logging
 import os
 import re
 import sys
@@ -72,6 +73,14 @@ _ALLOWED_SITES: dict[str, Path] = {
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\.png$")
 _MAX_PIPELINE_STEPS = 12
+
+logger = logging.getLogger("veto.backend")
+
+
+def _format_exception(exc: BaseException) -> str:
+    """Return a non-empty exception summary even for bare exceptions like NotImplementedError."""
+    detail = str(exc).strip()
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 # ---------------------------------------------------------------------------
@@ -308,7 +317,15 @@ class ManagedBrowserSession:
 
 
 class BrowserSessionManager:
-    """Manages isolated async Playwright Chromium contexts per VETO session."""
+    """
+    Manages isolated async Playwright Chromium contexts per VETO session.
+
+    On Windows, Uvicorn with --reload (or --workers > 1) forces
+    SelectorEventLoop, which does not support subprocess creation required by
+    Playwright. When running on a non-Proactor loop on Windows, all Playwright
+    operations are automatically dispatched to a dedicated daemon thread running
+    asyncio.ProactorEventLoop.
+    """
 
     def __init__(self) -> None:
         self._pw: Optional[Playwright] = None
@@ -316,6 +333,89 @@ class BrowserSessionManager:
         self._sessions: dict[str, ManagedBrowserSession] = {}
         self._init_lock: Optional[asyncio.Lock] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._worker_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._worker_thread: Optional[threading.Thread] = None
+        self._worker_lock = threading.Lock()
+
+    def _needs_worker_loop(self) -> bool:
+        """Return True on Windows when the current loop cannot spawn subprocesses."""
+        if sys.platform != "win32":
+            return False
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        proactor_cls = getattr(asyncio, "ProactorEventLoop", None)
+        return proactor_cls is not None and not isinstance(running, proactor_cls)
+
+    def _ensure_worker_loop(self) -> asyncio.AbstractEventLoop:
+        with self._worker_lock:
+            if self._worker_loop is not None and self._worker_loop.is_running():
+                return self._worker_loop
+
+            loop_ready = threading.Event()
+            holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+            def _worker_main() -> None:
+                loop = asyncio.ProactorEventLoop()
+                asyncio.set_event_loop(loop)
+                holder["loop"] = loop
+                loop_ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    try:
+                        pending = asyncio.all_tasks(loop)
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            loop.run_until_complete(
+                                asyncio.gather(*pending, return_exceptions=True)
+                            )
+                        loop.run_until_complete(loop.shutdown_asyncgens())
+                        loop.run_until_complete(loop.shutdown_default_executor())
+                    except Exception:
+                        logger.exception("Error tearing down Windows ProactorEventLoop thread")
+                    finally:
+                        asyncio.set_event_loop(None)
+                        loop.close()
+
+            thread = threading.Thread(
+                target=_worker_main,
+                name="veto-playwright-proactor",
+                daemon=True,
+            )
+            thread.start()
+            loop_ready.wait(timeout=10.0)
+            loop = holder.get("loop")
+            if loop is None:
+                raise RuntimeError("Failed to start Windows ProactorEventLoop thread for Playwright.")
+            self._worker_thread = thread
+            self._worker_loop = loop
+            logger.info(
+                "Using dedicated Windows ProactorEventLoop thread for Playwright "
+                "(active server loop does not support subprocesses)."
+            )
+            return loop
+
+    async def run_on_browser_loop(self, coro_factory: Any) -> Any:
+        """
+        Run an async browser operation on a subprocess-capable event loop.
+
+        Executes inline when already on a compatible loop (Linux/macOS, pytest,
+        or Uvicorn without --reload on Windows). Uses the dedicated
+        ProactorEventLoop thread when invoked from Windows SelectorEventLoop.
+        """
+        if not self._needs_worker_loop():
+            return await coro_factory()
+
+        worker_loop = self._ensure_worker_loop()
+
+        async def _invoke() -> Any:
+            return await coro_factory()
+
+        future = asyncio.run_coroutine_threadsafe(_invoke(), worker_loop)
+        return await asyncio.wrap_future(future)
 
     def _get_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -330,10 +430,25 @@ class BrowserSessionManager:
     async def _ensure_browser(self) -> Browser:
         if async_playwright is None:
             raise RuntimeError("Playwright is not installed.")
+        loop = asyncio.get_running_loop()
+        if sys.platform == "win32":
+            proactor_cls = getattr(asyncio, "ProactorEventLoop", None)
+            if proactor_cls is not None and not isinstance(loop, proactor_cls):
+                raise RuntimeError(
+                    f"Playwright requires ProactorEventLoop on Windows, got {type(loop).__name__}."
+                )
         async with self._get_lock():
             if self._browser is None or not self._browser.is_connected():
                 if self._pw is None:
-                    self._pw = await async_playwright().start()
+                    try:
+                        self._pw = await async_playwright().start()
+                    except Exception as exc:
+                        self._pw = None
+                        logger.exception(
+                            "Failed to start Playwright driver (%s)",
+                            _format_exception(exc),
+                        )
+                        raise
                 headless = _is_headless()
                 explicit_channel = _get_browser_channel()
                 candidates: list[Optional[str]] = (
@@ -346,9 +461,19 @@ class BrowserSessionManager:
                         if channel:
                             kwargs["channel"] = channel
                         self._browser = await self._pw.chromium.launch(**kwargs)
+                        logger.info(
+                            "Launched Chromium browser (channel=%r, headless=%s)",
+                            channel,
+                            headless,
+                        )
                         break
                     except Exception as exc:
                         last_exc = exc
+                        logger.warning(
+                            "Chromium launch attempt failed (channel=%r): %s",
+                            channel,
+                            _format_exception(exc),
+                        )
                 if self._browser is None:
                     raise last_exc or RuntimeError("Could not launch any Chromium browser.")
             return self._browser
@@ -391,23 +516,48 @@ class BrowserSessionManager:
             try:
                 await managed.context.close()
             except Exception:
-                pass
+                logger.exception("Error closing browser context for session %s", session_id)
 
-    async def shutdown(self) -> None:
+    async def _shutdown_on_current_loop(self) -> None:
         for sid in list(self._sessions.keys()):
             await self.close_session(sid)
         if self._browser is not None:
             try:
                 await self._browser.close()
             except Exception:
-                pass
+                logger.exception("Error closing Chromium browser during shutdown")
             self._browser = None
         if self._pw is not None:
             try:
                 await self._pw.stop()
             except Exception:
-                pass
+                logger.exception("Error stopping Playwright during shutdown")
             self._pw = None
+
+    async def shutdown(self) -> None:
+        with self._worker_lock:
+            worker_loop = self._worker_loop
+            worker_thread = self._worker_thread
+
+        if worker_loop is not None and worker_loop.is_running():
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    self._shutdown_on_current_loop(), worker_loop
+                )
+                await asyncio.wrap_future(future)
+            except Exception:
+                logger.exception("Error shutting down browser manager on ProactorEventLoop thread")
+            finally:
+                worker_loop.call_soon_threadsafe(worker_loop.stop)
+                if worker_thread is not None:
+                    worker_thread.join(timeout=5.0)
+                with self._worker_lock:
+                    self._worker_loop = None
+                    self._worker_thread = None
+                self._loop = None
+                self._init_lock = None
+        else:
+            await self._shutdown_on_current_loop()
 
 
 browser_manager = BrowserSessionManager()
@@ -1070,41 +1220,48 @@ async def run_session(
     if site not in _ALLOWED_SITES:
         raise HTTPException(status_code=400, detail=f"Site '{site}' is not permitted.")
 
-    try:
-        managed = await browser_manager.get_or_create(session_id, site)
-    except Exception as exc:
-        db.update_session(session_id, status="error", browser_status="error")
-        recorder.record_event(
-            {
-                "session_id": session_id,
-                "event_type": "error",
-                "action_kind": "launch_browser",
-                "verdict": "ERROR",
-                "details": {"error": str(exc)},
-            }
-        )
-        raise HTTPException(status_code=503, detail=f"Browser launch failed: {exc}") from exc
-
-    async with managed.lock:
+    async def _run_on_browser() -> None:
         try:
-            await _run_pipeline_until_pause_or_done(
-                session_id,
-                managed,
-                mandate,
-                session["workflow_mode"],
-            )
+            managed = await browser_manager.get_or_create(session_id, site)
         except Exception as exc:
+            err_text = _format_exception(exc)
+            logger.exception("Browser launch failed for session %s (%s)", session_id, err_text)
             db.update_session(session_id, status="error", browser_status="error")
             recorder.record_event(
                 {
                     "session_id": session_id,
                     "event_type": "error",
-                    "action_kind": "pipeline_error",
+                    "action_kind": "launch_browser",
                     "verdict": "ERROR",
-                    "details": {"error": str(exc)},
+                    "details": {"error": err_text},
                 }
             )
-            raise HTTPException(status_code=500, detail=f"Pipeline failed: {exc}") from exc
+            raise HTTPException(status_code=503, detail=f"Browser launch failed: {err_text}") from exc
+
+        async with managed.lock:
+            try:
+                await _run_pipeline_until_pause_or_done(
+                    session_id,
+                    managed,
+                    mandate,
+                    session["workflow_mode"],
+                )
+            except Exception as exc:
+                err_text = _format_exception(exc)
+                logger.exception("Pipeline failed for session %s (%s)", session_id, err_text)
+                db.update_session(session_id, status="error", browser_status="error")
+                recorder.record_event(
+                    {
+                        "session_id": session_id,
+                        "event_type": "error",
+                        "action_kind": "pipeline_error",
+                        "verdict": "ERROR",
+                        "details": {"error": err_text},
+                    }
+                )
+                raise HTTPException(status_code=500, detail=f"Pipeline failed: {err_text}") from exc
+
+    await browser_manager.run_on_browser_loop(_run_on_browser)
 
     return _build_session_response(session_id)
 
@@ -1173,85 +1330,88 @@ async def approve_decision(
         }
     )
 
-    managed = browser_manager.get(session_id)
-    if managed is None:
-        db.update_decision_status(session_id, payload.decision_id, "failed")
-        db.update_session(session_id, status="error", browser_status="closed")
-        raise HTTPException(
-            status_code=409,
-            detail="No active browser page exists for this session.",
-        )
+    async def _approve_on_browser() -> None:
+        managed = browser_manager.get(session_id)
+        if managed is None:
+            db.update_decision_status(session_id, payload.decision_id, "failed")
+            db.update_session(session_id, status="error", browser_status="closed")
+            raise HTTPException(
+                status_code=409,
+                detail="No active browser page exists for this session.",
+            )
 
-    session = db.get_session(session_id)
-    site = session["site"] if session else managed.site
+        session = db.get_session(session_id)
+        site = session["site"] if session else managed.site
 
-    async with managed.lock:
-        try:
-            exec_result = await executor.execute_async(approved_decision, managed.page)
-        finally:
-            if managed.active_scan_id:
-                executor.clear_scan(managed.active_scan_id)
-                managed.active_scan_id = ""
-        await managed.page.wait_for_timeout(150)
-        screenshot = await recorder.capture_screenshot_async(
-            session_id, "post_approval_execution", managed.page
-        )
-        recorder.record_event(
-            {
-                "session_id": session_id,
-                "event_type": "execution",
-                "action_kind": approved_decision.proposal.kind,
-                "verdict": "EXECUTED" if exec_result.success else "EXECUTION_FAILED",
-                "details": {
-                    "decision_id": payload.decision_id,
-                    "target": approved_decision.proposal.target,
-                    "selector": approved_decision.proposal.selector,
-                    "success": exec_result.success,
-                    "message": exec_result.message,
-                    "snapshot": exec_result.snapshot,
-                    "screenshot": screenshot,
-                },
-            }
-        )
+        async with managed.lock:
+            try:
+                exec_result = await executor.execute_async(approved_decision, managed.page)
+            finally:
+                if managed.active_scan_id:
+                    executor.clear_scan(managed.active_scan_id)
+                    managed.active_scan_id = ""
+            await managed.page.wait_for_timeout(150)
+            screenshot = await recorder.capture_screenshot_async(
+                session_id, "post_approval_execution", managed.page
+            )
+            recorder.record_event(
+                {
+                    "session_id": session_id,
+                    "event_type": "execution",
+                    "action_kind": approved_decision.proposal.kind,
+                    "verdict": "EXECUTED" if exec_result.success else "EXECUTION_FAILED",
+                    "details": {
+                        "decision_id": payload.decision_id,
+                        "target": approved_decision.proposal.target,
+                        "selector": approved_decision.proposal.selector,
+                        "success": exec_result.success,
+                        "message": exec_result.message,
+                        "snapshot": exec_result.snapshot,
+                        "screenshot": screenshot,
+                    },
+                }
+            )
 
-        # Actual outcome verification — never trust execution success alone
-        vr = await verifier.verify_async(
-            exec_result,
-            approved_decision.proposal,
-            managed.page,
-            site_hint=site,
-        )
-        vr_dict = verifier.serialize_verification(vr)
-        post_shot = await recorder.capture_screenshot_async(
-            session_id, "verification_state", managed.page
-        )
-        recorder.record_event(
-            {
-                "session_id": session_id,
-                "event_type": "verification",
-                "action_kind": "verify_outcome",
-                "verdict": vr_dict["status"],
-                "details": {
-                    "decision_id": payload.decision_id,
-                    "message": vr.message,
-                    "evidence": vr.evidence,
-                    "screenshot": post_shot,
-                },
-            }
-        )
+            # Actual outcome verification — never trust execution success alone
+            vr = await verifier.verify_async(
+                exec_result,
+                approved_decision.proposal,
+                managed.page,
+                site_hint=site,
+            )
+            vr_dict = verifier.serialize_verification(vr)
+            post_shot = await recorder.capture_screenshot_async(
+                session_id, "verification_state", managed.page
+            )
+            recorder.record_event(
+                {
+                    "session_id": session_id,
+                    "event_type": "verification",
+                    "action_kind": "verify_outcome",
+                    "verdict": vr_dict["status"],
+                    "details": {
+                        "decision_id": payload.decision_id,
+                        "message": vr.message,
+                        "evidence": vr.evidence,
+                        "screenshot": post_shot,
+                    },
+                }
+            )
 
-        db.update_decision_status(
-            session_id,
-            payload.decision_id,
-            "executed" if exec_result.success else "failed",
-        )
-        db.update_session(
-            session_id,
-            status="verified" if vr.success else "verification_failed",
-            browser_status="completed",
-            current_url=managed.page.url or "",
-            verification=vr_dict,
-        )
+            db.update_decision_status(
+                session_id,
+                payload.decision_id,
+                "executed" if exec_result.success else "failed",
+            )
+            db.update_session(
+                session_id,
+                status="verified" if vr.success else "verification_failed",
+                browser_status="completed",
+                current_url=managed.page.url or "",
+                verification=vr_dict,
+            )
+
+    await browser_manager.run_on_browser_loop(_approve_on_browser)
 
     return _build_session_response(session_id)
 

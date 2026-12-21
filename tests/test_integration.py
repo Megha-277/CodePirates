@@ -469,3 +469,27 @@ class TestLiveChromiumWorkflows:
                 main.mock_server.stop()
 
         asyncio.run(_run())
+
+    def test_windows_selector_loop_dispatches_playwright_to_proactor(self, isolated_env):
+        if sys.platform != "win32":
+            pytest.skip("Windows-specific SelectorEventLoop -> ProactorEventLoop test")
+
+        async def _run():
+            try:
+                created = main.create_session(
+                    main.CreateSessionRequest(site="cookienest", mode="direct")
+                )
+                sid = created["session_id"]
+                assert main.browser_manager._needs_worker_loop() is True
+                done = await main.run_session(sid)
+                assert done["session"]["status"] == "verified"
+                assert done["verification"]["success"] is True
+            finally:
+                await main.browser_manager.shutdown()
+                main.mock_server.stop()
+
+        asyncio.run(_run(), loop_factory=asyncio.SelectorEventLoop)
+
+    def test_format_exception_handles_empty_message_exceptions(self):
+        assert main._format_exception(NotImplementedError()) == "NotImplementedError"
+        assert main._format_exception(RuntimeError("boom")) == "RuntimeError: boom"
