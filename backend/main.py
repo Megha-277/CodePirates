@@ -47,6 +47,7 @@ from mandate import (
     Mandate,
     cookienest_reject_mandate,
     create_mandate,
+    flyclaim_enquiry_mandate,
     streamly_cancellation_mandate,
 )
 from navigator import ActionProposal, PageElement, RiskLevel
@@ -66,8 +67,9 @@ except ImportError:  # pragma: no cover
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SITES_DIR = (_REPO_ROOT / "sites").resolve()
 _ALLOWED_SITES: dict[str, Path] = {
-    "streamly": (_SITES_DIR / "streamly").resolve(),
+    "streamly":  (_SITES_DIR / "streamly").resolve(),
     "cookienest": (_SITES_DIR / "cookienest").resolve(),
+    "flyclaim":  (_SITES_DIR / "flyclaim").resolve(),
 }
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -572,6 +574,8 @@ def _default_mandate_for_site(site: str) -> Mandate:
         return streamly_cancellation_mandate()
     if site == "cookienest":
         return cookienest_reject_mandate()
+    if site == "flyclaim":
+        return flyclaim_enquiry_mandate()
     raise ValueError(f"Unsupported site '{site}'.")
 
 
@@ -1062,6 +1066,8 @@ if _ALLOWED_SITES["streamly"].is_dir():
     app.mount("/sites/streamly", StaticFiles(directory=str(_ALLOWED_SITES["streamly"]), html=True), name="streamly")
 if _ALLOWED_SITES["cookienest"].is_dir():
     app.mount("/sites/cookienest", StaticFiles(directory=str(_ALLOWED_SITES["cookienest"]), html=True), name="cookienest")
+if _ALLOWED_SITES["flyclaim"].is_dir():
+    app.mount("/sites/flyclaim", StaticFiles(directory=str(_ALLOWED_SITES["flyclaim"]), html=True), name="flyclaim")
 
 
 # ---------------------------------------------------------------------------
@@ -1156,6 +1162,18 @@ def list_workflows() -> dict[str, Any]:
                 ),
                 "modes": ["granular", "direct"],
                 "default_mandate": db.serialize_mandate(cookienest_reject_mandate()),
+            },
+            {
+                "site": "flyclaim",
+                "name": "FlyClaim Compensation Enquiry",
+                "description": (
+                    "Fills the flight compensation enquiry form (flight number, airline, "
+                    "travel date, route, passenger details), blocks tracking acceptance, "
+                    "pauses for approval before final submission, and verifies the "
+                    "confirmation step and localStorage state."
+                ),
+                "modes": ["default"],
+                "default_mandate": db.serialize_mandate(flyclaim_enquiry_mandate()),
             },
         ]
     }

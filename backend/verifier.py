@@ -323,15 +323,114 @@ def _evaluate_generic_state(
     )
 
 
+_FLYCLAIM_INSPECT_SCRIPT = r"""
+() => {
+  let stored = null;
+  try {
+    const raw = window.localStorage.getItem("flyclaim_enquiry_state");
+    stored = raw ? JSON.parse(raw) : null;
+  } catch (_err) {
+    stored = null;
+  }
+
+  const headerPill = document.getElementById("header-status-pill");
+  const confirmStep = document.getElementById("confirmation-step");
+  const formStep    = document.getElementById("form-step");
+  const reviewStep  = document.getElementById("review-step");
+  const refId       = document.getElementById("confirm-reference-id");
+  const submittedAt = document.getElementById("confirm-submitted-at");
+
+  return {
+    url: window.location.href,
+    title: document.title,
+    body_enquiry_status: document.body
+      ? document.body.getAttribute("data-enquiry-status")
+      : null,
+    header_pill_status: headerPill
+      ? headerPill.getAttribute("data-status")
+      : null,
+    confirmation_step_visible: confirmStep ? !confirmStep.hidden : false,
+    form_step_hidden: formStep ? Boolean(formStep.hidden) : false,
+    review_step_hidden: reviewStep ? Boolean(reviewStep.hidden) : false,
+    reference_id: refId ? (refId.textContent || "").trim() : null,
+    submitted_at: submittedAt ? (submittedAt.textContent || "").trim() : null,
+    local_storage: stored,
+  };
+}
+"""
+
+
+def _evaluate_flyclaim_state(
+    state: dict[str, Any],
+    result: Any,
+) -> VerificationResult:
+    """Validate observed FlyClaim DOM + localStorage state after form submission."""
+    ls = state.get("local_storage")
+    ls_status = ls.get("status") if isinstance(ls, dict) else None
+    ls_enquiry = ls.get("enquiry") if isinstance(ls, dict) else None
+    reference_id = state.get("reference_id") or (
+        ls.get("referenceId") if isinstance(ls, dict) else None
+    )
+
+    checks = {
+        "execution_completed": bool(getattr(result, "success", False)),
+        "confirmation_step_visible": bool(state.get("confirmation_step_visible")),
+        "form_and_review_hidden": (
+            bool(state.get("form_step_hidden")) and bool(state.get("review_step_hidden"))
+        ),
+        "local_storage_submitted": ls_status == "submitted",
+        "local_storage_enquiry_present": isinstance(ls_enquiry, dict) and bool(ls_enquiry),
+    }
+
+    all_passed = all(checks.values())
+    evidence = {
+        "site": "flyclaim",
+        "status": "VERIFIED" if all_passed else "FAILED",
+        "checks": checks,
+        "observed": {
+            "url": state.get("url"),
+            "body_enquiry_status": state.get("body_enquiry_status"),
+            "header_pill_status": state.get("header_pill_status"),
+            "confirmation_step_visible": state.get("confirmation_step_visible"),
+            "reference_id": reference_id,
+            "submitted_at": state.get("submitted_at"),
+            "local_storage_status": ls_status,
+        },
+        "execution_message": getattr(result, "message", ""),
+    }
+
+    if all_passed:
+        return VerificationResult(
+            success=True,
+            message=(
+                f"VERIFIED: FlyClaim compensation enquiry submitted successfully "
+                f"(Reference ID: {reference_id})."
+            ),
+            evidence=evidence,
+        )
+
+    failed = [name for name, ok in checks.items() if not ok]
+    return VerificationResult(
+        success=False,
+        message=(
+            "FAILED: FlyClaim enquiry submission could not be verified from actual page state "
+            f"(failed checks: {', '.join(failed)})."
+        ),
+        evidence=evidence,
+    )
+
+
 def _detect_site(url: str, title: str, site_hint: str = "") -> str:
     hint = (site_hint or "").strip().lower()
-    if hint in ("streamly", "cookienest"):
+    if hint in ("streamly", "cookienest", "flyclaim"):
         return hint
     combined = f"{url} {title}".lower()
     if "streamly" in combined:
         return "streamly"
     if "cookienest" in combined:
         return "cookienest"
+    if "flyclaim" in combined:
+        return "flyclaim"
     return ""
 
 
@@ -372,6 +471,10 @@ async def verify_async(
     if site == "cookienest":
         state = await page.evaluate(_COOKIENEST_INSPECT_SCRIPT)
         return _evaluate_cookienest_state(state, result)
+
+    if site == "flyclaim":
+        state = await page.evaluate(_FLYCLAIM_INSPECT_SCRIPT)
+        return _evaluate_flyclaim_state(state, result)
 
     basic_state = await page.evaluate(
         "() => ({ url: window.location.href, title: document.title })"
@@ -421,6 +524,10 @@ def verify(
     if site == "cookienest":
         state = page.evaluate(_COOKIENEST_INSPECT_SCRIPT)
         return _evaluate_cookienest_state(state, result)
+
+    if site == "flyclaim":
+        state = page.evaluate(_FLYCLAIM_INSPECT_SCRIPT)
+        return _evaluate_flyclaim_state(state, result)
 
     basic_state = page.evaluate(
         "() => ({ url: window.location.href, title: document.title })"
