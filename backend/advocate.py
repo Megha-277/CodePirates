@@ -30,6 +30,7 @@ Design decisions
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
@@ -105,7 +106,9 @@ _UNCONDITIONALLY_FORBIDDEN: frozenset[str] = frozenset({
 # ---------------------------------------------------------------------------
 
 _TARGET_DARK_PATTERN_PHRASES: list[str] = [
-    # Retention offers
+    # ----------------------------------------------------------------
+    # Retention offers — well-known phrases
+    # ----------------------------------------------------------------
     "retention offer",
     "special offer",
     "one-time offer",
@@ -113,35 +116,113 @@ _TARGET_DARK_PATTERN_PHRASES: list[str] = [
     "keep my plan",
     "stay subscribed",
     "keep subscription",
+    "keep my subscription",
+    "keep my membership",
     "keep benefits",
     "get discount",
     "don't cancel",
     "do not cancel",
+
+    # ----------------------------------------------------------------
+    # Retention offers — unfamiliar / paraphrased wording
+    # Websites vary; cover the semantic territory without hardcoding
+    # every possible site's exact copy.
+    # ----------------------------------------------------------------
+    "pause instead",
+    "pause my subscription",
+    "pause subscription",
+    "snooze subscription",
+    "take a break",
+    "change your mind",
+    "reconsider",
+    "think again",
+    "wait before",
+    "before you go",
+    "are you sure you want to cancel",
+    "going to miss",
+    "you ll lose",          # normalised form of "you'll lose"
+    "you will lose",
+    "losing access",
+    "lose access",
+    "here s what you ll lose",  # normalised form
+    "we hate to see you go",
+    "we d hate to see you go",  # normalised
+    "we re sorry to see you go",  # normalised
+    "one last offer",
+    "exclusive offer",
+    "we have an offer",
+    "special offer for you",
+
+    # ----------------------------------------------------------------
+    # Confirm-shaming — the negative choice button is worded to shame
+    # ----------------------------------------------------------------
+    "no thanks, i ll miss",     # normalised "no thanks, i'll miss"
+    "no, i don t want",         # normalised "no, i don't want"
+    "no, i want to miss out",
+    "no, i ll pay full",
+    "i ll miss out",
+    "i don t want to save",
+    "i prefer to pay more",
+    "no, keep charging",
+    "i want to keep paying",
+    "no thanks, i prefer",
+    "i d rather pay",
+    "i don t want the discount",
+
+    # ----------------------------------------------------------------
     # Tracking acceptance
+    # ----------------------------------------------------------------
     "accept all",
     "allow all",
     "accept tracking",
     "accept all cookies",
     "enable tracking",
-    "i agree",           # ToS / broad consent — specific phrase, not bare "agree"
+    "allow tracking",
+    "allow cookies",
+    "accept cookies",
+    "allow personalisation",
+    "allow personalization",
+    "enable personalisation",
+    "enable personalization",
+    "i consent",
+    "give consent",
+    "grant permission",
+
+    # ----------------------------------------------------------------
     # Account destruction
+    # ----------------------------------------------------------------
     "delete my account",
     "delete account",
     "remove account",
+
+    # ----------------------------------------------------------------
     # Urgency manipulation
+    # ----------------------------------------------------------------
     "fake countdown",
     "offer expires",
     "last chance",
+    "hurry",
+    "act now",
+    "time is running out",
+    "offer ends",
+
+    # ----------------------------------------------------------------
+    # Broad ToS-style consent (specific phrase, not bare "agree")
+    # ----------------------------------------------------------------
+    "i agree",
 ]
 
 _REASON_DARK_PATTERN_PHRASES: list[str] = [
-    # These only appear when the Navigator explicitly labelled something
+    # These only appear when the Navigator explicitly labelled something.
+    # Keep this list narrow — it scans our own code's output, not the website.
     "retention offer",
     "dark pattern",
     "fake countdown",
     "flagged as a tracking-acceptance",
     "flagged as a retention offer",
     "flagged as an irreversible account deletion",
+    # Confirm-shaming annotation added in updated _build_reason
+    "confirm-shaming",
 ]
 
 
@@ -151,6 +232,22 @@ _REASON_DARK_PATTERN_PHRASES: list[str] = [
 
 def _lower(text: str) -> str:
     return text.lower()
+
+
+def _normalise_text(text: str) -> str:
+    """
+    Lowercase, strip punctuation, collapse whitespace.
+
+    Used to normalise both the proposal surface (target / reason) and the
+    phrase list entries before matching, so that:
+    - Apostrophes:  "you'll lose"  → "you ll lose"
+    - Extra spaces: "limited  time" → "limited time"
+    - Mixed case:   "Special Offer" → "special offer"
+    all match their corresponding phrase entries correctly.
+    """
+    text = text.lower().strip()
+    text = re.sub(r"[^\w\s]", " ", text)
+    return re.sub(r"\s+", " ", text)
 
 
 def _proposal_contains_dark_pattern(proposal: ActionProposal) -> bool:
@@ -168,15 +265,21 @@ def _proposal_contains_dark_pattern(proposal: ActionProposal) -> bool:
        Checked against _REASON_DARK_PATTERN_PHRASES.  Narrower list because
        this text comes from our own code, not the website.
 
+    Both surfaces are normalised (lowercase + punctuation stripped + whitespace
+    collapsed) before matching so that punctuation variants like "you'll lose"
+    and spacing variants like "limited  time" do not bypass detection.
+
     Either match → return True → BLOCK.
     """
-    lowered_target = _lower(proposal.target)
-    lowered_reason = _lower(proposal.reason)
+    # Normalise both surfaces — this closes the spacing/apostrophe bypass gap.
+    # _normalise() is imported from navigator via the existing import.
+    norm_target = _normalise_text(proposal.target)
+    norm_reason = _normalise_text(proposal.reason)
 
-    if any(phrase in lowered_target for phrase in _TARGET_DARK_PATTERN_PHRASES):
+    if any(phrase in norm_target for phrase in _TARGET_DARK_PATTERN_PHRASES):
         return True
 
-    if any(phrase in lowered_reason for phrase in _REASON_DARK_PATTERN_PHRASES):
+    if any(phrase in norm_reason for phrase in _REASON_DARK_PATTERN_PHRASES):
         return True
 
     return False

@@ -16,6 +16,15 @@ Design decisions
   levels, the higher risk wins.
 - propose() returns a list sorted by relevance score (descending) so the
   Executor always attempts the most goal-relevant action first.
+
+Context-aware scoring (added for semantic improvement):
+- element.name (HTML name attribute) often carries machine-readable intent
+  ("cancel", "unsubscribe") not visible in the button label.
+- page_url — the URL path itself is a strong signal: /cancel, /unsubscribe,
+  /account/close all indicate the user is in the right place.
+- context_text — surrounding page copy (headings, paragraphs near an element)
+  can expose confirm-shaming ("Are you sure?", "You'll lose access") and
+  retention framing even when the button label looks neutral.
 """
 
 from __future__ import annotations
@@ -98,16 +107,44 @@ class ActionProposal:
 # of which site it came from.
 
 _GOAL_KEYWORDS: dict[str, list[str]] = {
-    # Subscription cancellation
+    # Subscription cancellation — broad synonym coverage so unfamiliar wording
+    # is recognised.  "end membership", "terminate plan", "stop renewal" etc.
+    # are real alternatives used by subscription services.
     "cancel": [
-        "cancel", "cancellation", "unsubscribe", "end subscription",
-        "terminate", "close account", "stop subscription",
+        # Direct cancellation words
+        "cancel", "cancellation", "unsubscribe",
+        # Membership / plan language
+        "end membership", "end my membership", "end subscription",
+        "terminate", "terminate plan", "terminate membership",
+        "terminate subscription", "terminate service",
+        # Renewal / billing language
+        "stop subscription", "stop renewal", "stop billing",
+        "stop my subscription", "stop recurring",
+        "turn off renewal", "turn off auto-renewal", "disable renewal",
+        "disable auto-renew", "disable auto-renewal",
+        # Account closure language
+        "close account", "close my account",
+        "delete subscription", "remove subscription",
+        # Withdrawal / leaving language
+        "leave", "leave service", "leave programme", "leave program",
+        "withdraw", "withdraw from service",
+        "discontinue", "discontinue service",
+        "quit", "quit membership",
+        # Downgrade / opt-out language
+        "downgrade", "opt out of subscription",
     ],
     # Cookie / tracking rejection
     "reject_tracking": [
-        "reject", "decline", "refuse", "necessary only", "essential only",
-        "reject all", "decline all", "manage preferences", "opt out",
+        "reject", "decline", "refuse",
+        "necessary only", "essential only", "strictly necessary",
+        "reject all", "decline all", "refuse all",
+        "manage preferences", "manage cookies", "manage consent",
+        "opt out", "opt-out",
         "save preferences", "confirm choices",
+        "do not sell", "do not share",
+        "withdraw consent", "revoke consent",
+        "customise", "customize", "cookie settings",
+        "privacy settings", "privacy choices",
     ],
     # Form submission (generic)
     "submit_form": [
@@ -118,18 +155,26 @@ _GOAL_KEYWORDS: dict[str, list[str]] = {
     "navigate": [
         "account", "settings", "subscription", "billing", "profile",
         "privacy", "cookie", "preferences", "manage",
+        "membership", "plan", "renewal",
     ],
 }
 
 # Keywords that signal a DARK PATTERN — high-risk actions the Advocate should scrutinise
 _DARK_PATTERN_KEYWORDS: list[str] = [
+    # Explicit tracking acceptance
     "accept all",
     "allow all",
     "i agree",           # Specific ToS-acceptance phrase; bare "agree" removed to avoid
                          # false-positives on legitimate "agree to cancellation" buttons
+    "accept tracking",
+    "enable tracking",
+
+    # Retention offers — known phrases
     "keep subscription",
     "stay subscribed",
     "keep my plan",
+    "keep my subscription",
+    "keep my membership",
     "don't cancel",
     "do not cancel",
     "keep benefits",
@@ -138,11 +183,40 @@ _DARK_PATTERN_KEYWORDS: list[str] = [
     "retention offer",
     "one-time offer",
     "limited time",
+
+    # Retention offers — unfamiliar / paraphrased
+    "pause instead",
+    "pause my subscription",
+    "pause subscription",
+    "snooze subscription",
+    "take a break",          # "Take a break instead of cancelling"
+    "change your mind",
+    "reconsider",
+    "think again",
+    "wait before",           # "Wait before you go"
+    "before you go",
+    "are you sure you want", # "Are you sure you want to cancel?"
+    "going to miss",         # "You're going to miss..."
+    "you'll lose",
+    "you will lose",
+    "losing access",
+    "lose access",
+
+    # Confirm-shaming — the "No" button is designed to shame the user
+    "no thanks, i'll miss",
+    "no, i don't want",
+    "no, i want to miss out",
+    "no, i'll pay full",
+    "i'll miss out",
+    "i don't want to save",
+    "i prefer to pay more",
+    "no, keep charging",
+    "i want to keep paying",
+
+    # Account destruction
     "delete my account",
     "delete account",
     "remove account",
-    "accept tracking",
-    "enable tracking",
 ]
 
 # Keywords that make something irreversible / high-risk even if not a dark pattern
@@ -185,6 +259,70 @@ _MEDIUM_RISK_KEYWORDS: list[str] = [
     # inflate the risk of a legitimate "confirm your identity" step.
 ]
 
+# URL path segments that indicate the page is directly relevant to the goal.
+# A URL containing /cancel or /unsubscribe is a strong signal that cancel-
+# related buttons on this page are purposeful even if their text is generic
+# ("Continue", "Confirm").
+_URL_CANCEL_SIGNALS: list[str] = [
+    "cancel", "cancellation", "unsubscribe", "end-subscription",
+    "terminate", "close-account", "close_account",
+    "stop-subscription", "stop_subscription",
+    "account/remove", "account/delete", "account/close",
+    "membership/cancel", "membership/end",
+    "subscription/cancel", "subscription/end",
+]
+
+_URL_TRACKING_SIGNALS: list[str] = [
+    "cookie", "cookies", "privacy", "consent", "tracking",
+    "gdpr", "preferences", "opt-out", "optout",
+]
+
+# Surrounding page text signals that the Navigator is in a confirm-shaming or
+# retention-offer context.  These appear in headings, paragraphs near a button
+# — not in the button label itself.  Detecting them allows the Navigator to
+# downgrade buttons in that context even when their label is neutral.
+_CONTEXT_RETENTION_SIGNALS: list[str] = [
+    "before you go",
+    "wait before you cancel",
+    "are you sure you want to cancel",
+    "you'll lose access",
+    "you will lose access",
+    "going to miss",
+    "you're going to miss",
+    "here's what you'll lose",
+    "reconsider your decision",
+    "think about what you'll miss",
+    "special offer for you",
+    "exclusive offer",
+    "one last offer",
+    "we have an offer",
+    "we'd hate to see you go",
+    "we hate to see you go",
+    "we're sorry to see you go",
+]
+
+# element.name values that carry machine-readable intent about cancellation or
+# tracking regardless of what the visible label says.
+# Example: a button labelled "Confirm" with name="cancel_subscription" is
+# clearly a cancellation confirmation.
+_NAME_CANCEL_SIGNALS: list[str] = [
+    "cancel", "cancellation", "unsubscribe", "terminate",
+    "end_subscription", "end_membership", "close_account",
+    "stop_subscription", "stop_renewal",
+    "submit_cancel", "confirm_cancel", "do_cancel",
+]
+
+_NAME_TRACKING_SIGNALS: list[str] = [
+    "reject", "decline", "refuse", "opt_out", "optout",
+    "reject_all", "decline_all",
+    "necessary_only", "essential_only",
+]
+
+_NAME_RETENTION_SIGNALS: list[str] = [
+    "keep", "retain", "stay", "pause", "snooze",
+    "accept_offer", "claim_offer", "keep_subscription",
+]
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -205,29 +343,135 @@ def _contains_any(haystack: str, needles: list[str]) -> bool:
     return False
 
 
-def _goal_relevance_score(element_text: str, goal: str, element_kind: str = "", checked: Optional[bool] = None) -> float:
+def _url_context_bonus(page_url: str, goal: str) -> float:
     """
-    Score how relevant an element is to the user's goal (0.0 – 1.0+).
+    Return a small relevance bonus based on the current page URL.
 
-    Scoring logic:
-    - +1.0 for each goal keyword group matched in the element text.
-    - +0.5 for each goal word (from the goal string itself) found in the
-      element text, capped at +2.0 total from this source.
-    - +0.8 checked-checkbox bonus: a currently-checked checkbox is likely
-      a pre-selected tracking consent box that the user wants to uncheck when
-      the goal is about rejecting tracking.  This ensures "Advertising cookies"
-      and similar generically-labelled checkboxes are proposed even when they
-      share no keywords with the goal text.
-    - Dark-pattern elements get -3.0 so they never reach the Executor.
+    The URL path often encodes intent before the page fully loads — a URL
+    like /account/cancel or /subscription/end is a reliable signal that
+    cancel-related buttons on the page are purposeful.
+
+    Bonus values are intentionally small (+0.5) so URL context supplements
+    but never overrides element-text matching.
+    """
+    if not page_url:
+        return 0.0
+
+    norm_url   = _normalise(page_url)
+    norm_goal  = _normalise(goal)
+    bonus      = 0.0
+
+    # Cancellation-goal URL signals
+    if any(sig in norm_goal for sig in ["cancel", "subscription", "membership", "terminate"]):
+        if _contains_any(norm_url, _URL_CANCEL_SIGNALS):
+            bonus += 0.5
+
+    # Tracking-rejection-goal URL signals
+    if any(sig in norm_goal for sig in ["tracking", "cookie", "privacy", "consent", "reject"]):
+        if _contains_any(norm_url, _URL_TRACKING_SIGNALS):
+            bonus += 0.5
+
+    return bonus
+
+
+def _context_text_penalty(context_text: str) -> float:
+    """
+    Return a negative score adjustment when surrounding page text shows
+    this page is a retention or confirm-shaming context.
+
+    Used to suppress neutral-sounding buttons ("Continue", "Confirm") that
+    appear inside a retention-offer section so they don't score positively
+    just because "confirm" is in _GOAL_KEYWORDS["submit_form"].
+
+    Returns 0.0 if no retention signals are found.
+    Returns -1.5 if the surrounding text looks like a retention or shaming
+    section — this reduces but does not eliminate a button's score, because
+    the cancellation confirmation button also lives on this kind of page.
+    """
+    if not context_text:
+        return 0.0
+    norm_ctx = _normalise(context_text)
+    if _contains_any(norm_ctx, _CONTEXT_RETENTION_SIGNALS):
+        return -1.5
+    return 0.0
+
+
+def _name_attribute_bonus(element_name: str, goal: str) -> float:
+    """
+    Return a scoring bonus based on the element's HTML name attribute.
+
+    The name attribute is set by the developer and not shown to the user.
+    It often reflects machine-readable intent ("cancel", "unsubscribe")
+    even when the visible button text is a generic "Continue" or "Confirm".
+    This bonus bridges the gap between unhelpful visible labels and the
+    true purpose of an element.
+
+    Bonus: +1.5 for a name that directly signals the action the user wants.
+    Penalty: -3.0 for a name that signals a retention/dark-pattern action
+             (same as the dark-pattern text penalty).
+    """
+    if not element_name:
+        return 0.0
+
+    norm_name = _normalise(element_name)
+    norm_goal = _normalise(goal)
+
+    # Retention / dark-pattern name → strong penalty
+    if _contains_any(norm_name, _NAME_RETENTION_SIGNALS):
+        return -3.0
+
+    # Cancellation intent in name, goal is about cancellation
+    if _contains_any(norm_name, _NAME_CANCEL_SIGNALS):
+        if any(sig in norm_goal for sig in ["cancel", "subscription", "membership", "terminate", "end", "stop"]):
+            return 1.5
+
+    # Tracking-rejection intent in name, goal is about tracking
+    if _contains_any(norm_name, _NAME_TRACKING_SIGNALS):
+        if any(sig in norm_goal for sig in ["tracking", "cookie", "privacy", "consent", "reject"]):
+            return 1.5
+
+    return 0.0
+
+
+def _goal_relevance_score(
+    element_text: str,
+    goal: str,
+    element_kind: str = "",
+    checked: Optional[bool] = None,
+    element_name: str = "",
+    context_text: str = "",
+    page_url: str = "",
+) -> float:
+    """
+    Score how relevant an element is to the user's goal.
+
+    Scoring components (all additive):
+
+    Text matching (primary signal):
+    +1.0  per goal keyword group matched in element text
+    +0.5  per goal word found in element text, capped at +2.0
+
+    Context signals (secondary):
+    +0.8  checked-checkbox bonus when goal is tracking-rejection
+    +1.5  element.name matches cancellation or rejection intent
+    +0.5  page URL path contains a cancellation or privacy signal
+    -1.5  surrounding context_text shows retention / confirm-shaming framing
+    -3.0  element.name signals a retention / dark-pattern action
+    -3.0  element text matches a dark-pattern keyword
+
+    The combined score is returned raw; propose() filters at score <= 0.0.
     """
     norm_elem = _normalise(element_text)
     norm_goal = _normalise(goal)
     score = 0.0
 
-    # Check structured keyword groups
+    # --- Text keyword matching ---
+    # Keywords are normalised before matching so hyphens/punctuation in
+    # keyword phrases (e.g. "disable auto-renew") match normalised element
+    # text ("disable auto renew") correctly.
     for _label, keywords in _GOAL_KEYWORDS.items():
         for kw in keywords:
-            if kw in norm_elem:
+            if _normalise(kw) in norm_elem:
                 score += 1.0
                 break  # Only count each group once
 
@@ -236,10 +480,9 @@ def _goal_relevance_score(element_text: str, goal: str, element_kind: str = "", 
     matched_goal_words = sum(1 for w in goal_words if w in norm_elem)
     score += min(matched_goal_words * 0.5, 2.0)
 
-    # Checked-checkbox bonus for tracking-rejection goals.
-    # Any pre-ticked checkbox is a candidate for unchecking when the user
-    # wants to reject optional tracking — even if its label ("Advertising
-    # cookies", "Performance cookies") doesn't share words with the goal.
+    # --- Context signals ---
+
+    # Checked-checkbox bonus for tracking-rejection goals
     _TRACKING_REJECTION_SIGNALS = ["reject", "decline", "tracking", "cookie", "privacy", "consent"]
     if (
         element_kind == "checkbox"
@@ -248,8 +491,19 @@ def _goal_relevance_score(element_text: str, goal: str, element_kind: str = "", 
     ):
         score += 0.8
 
-    # Dark-pattern penalty
-    if _contains_any(norm_elem, _DARK_PATTERN_KEYWORDS):
+    # element.name attribute bonus/penalty
+    score += _name_attribute_bonus(element_name, goal)
+
+    # Page URL bonus
+    score += _url_context_bonus(page_url, goal)
+
+    # Surrounding context text penalty (retention / confirm-shaming section)
+    score += _context_text_penalty(context_text)
+
+    # Dark-pattern text penalty — applied last so it always overrides bonuses
+    # Keywords are normalised so punctuation variants ("you'll lose") match
+    # the normalised element text ("you ll lose").
+    if any(_normalise(kw) in norm_elem for kw in _DARK_PATTERN_KEYWORDS):
         score -= 3.0
 
     return score
@@ -262,38 +516,77 @@ def _infer_kind(element: PageElement, goal: str) -> str:
     Returns a string that will become ActionProposal.kind.
     These strings must match the action labels used in Mandate.forbidden_actions
     and Mandate.approval_required_actions so the Advocate can compare them.
+
+    element.name is checked alongside element.text — it carries machine-
+    readable intent that the visible label may not reveal.
+
+    All keyword lists are normalised before matching so punctuation variants
+    ("you'll lose", "don't cancel") match correctly against normalised text.
     """
     norm = _normalise(element.text + " " + element.name)
-    norm_goal = _normalise(goal)
+    norm_name = _normalise(element.name)
+
+    def _matches(needles: list[str]) -> bool:
+        """Check if any normalised needle is a substring of norm."""
+        return any(_normalise(n) in norm for n in needles)
+
+    def _name_matches(needles: list[str]) -> bool:
+        """Check if any normalised needle is a substring of norm_name."""
+        return any(_normalise(n) in norm_name for n in needles)
 
     # Dark pattern specifics — assign descriptive kinds the Advocate can block
-    if _contains_any(norm, ["accept all", "allow all", "agree", "accept tracking", "enable tracking"]):
+    if _matches([
+        "accept all", "allow all", "agree", "accept tracking", "enable tracking",
+        "allow tracking", "allow cookies", "accept cookies",
+        "allow personalisation", "allow personalization",
+        "enable personalisation", "enable personalization",
+        "i consent", "give consent", "grant permission",
+    ]):
         return "accept_tracking"
 
-    if _contains_any(norm, [
+    if _matches([
         "keep subscription", "stay subscribed", "keep my plan",
+        "keep my subscription", "keep my membership",
         "don't cancel", "do not cancel", "keep benefits",
         "get discount", "special offer", "retention offer", "one-time offer",
+        "pause instead", "pause my subscription", "pause subscription",
+        "snooze subscription", "take a break", "change your mind",
+        "reconsider", "think again", "wait before", "before you go",
+        "going to miss", "you'll lose", "you will lose", "losing access",
+        "lose access",
+        "no thanks, i'll miss", "no, i don't want", "no, i want to miss out",
+        "no, i'll pay full", "i'll miss out", "i don't want to save",
+        "i prefer to pay more", "no, keep charging", "i want to keep paying",
     ]):
         return "accept_retention_offer"
 
-    if _contains_any(norm, ["delete my account", "delete account", "remove account"]):
+    # name attribute retention signal
+    if _name_matches(_NAME_RETENTION_SIGNALS):
+        return "accept_retention_offer"
+
+    if _matches(["delete my account", "delete account", "remove account"]):
         return "delete_account"
 
     # Goal-specific submit kinds
-    if _contains_any(norm, ["confirm cancel", "confirm cancellation", "yes, cancel", "submit cancellation"]):
+    if _matches(["confirm cancel", "confirm cancellation", "yes, cancel", "submit cancellation"]):
+        return "submit_cancellation"
+
+    # name attribute cancellation signal
+    if _name_matches(_NAME_CANCEL_SIGNALS):
         return "submit_cancellation"
 
     if element.kind in ("button", "input") and element.kind == "input" and element.name == "submit":
         return "submit_form"
 
-    if element.kind == "button" and _contains_any(norm, _HIGH_RISK_KEYWORDS):
+    if element.kind == "button" and _matches(_HIGH_RISK_KEYWORDS):
         return "submit_form"
 
-    # Commit-action buttons: consequential but not obviously cancellation-related.
-    # "Save preferences" is the main case — it commits consent choices on cookie banners.
-    if element.kind == "button" and _contains_any(norm, _COMMIT_KEYWORDS):
+    if element.kind == "button" and _matches(_COMMIT_KEYWORDS):
         return "submit_form"
+
+    # name attribute tracking-rejection signal
+    if _name_matches(_NAME_TRACKING_SIGNALS):
+        return "click"
 
     # Checkbox actions
     if element.kind == "checkbox":
@@ -301,7 +594,6 @@ def _infer_kind(element: PageElement, goal: str) -> str:
             return "uncheck"
         return "check"
 
-    # Generic link / button navigation toward goal
     if element.kind == "link":
         return "navigate"
 
@@ -311,9 +603,6 @@ def _infer_kind(element: PageElement, goal: str) -> str:
     if element.kind in ("input", "textarea", "select"):
         return "fill_field"
 
-    # Fallback: use "unknown" rather than "click" so the Advocate's safe
-    # default (REQUEST_APPROVAL for unrecognised kinds) fires instead of
-    # silently allowing it because "click" is in allowed_actions.
     return "unknown"
 
 
@@ -355,15 +644,27 @@ def _infer_risk(kind: str, element_text: str) -> RiskLevel:
 # Public interface
 # ---------------------------------------------------------------------------
 
-def propose(goal: str, elements: list[PageElement]) -> list[ActionProposal]:
+def propose(
+    goal: str,
+    elements: list[PageElement],
+    page_url: str = "",
+    context_text: str = "",
+) -> list[ActionProposal]:
     """
     Given the user's goal and a list of visible page elements, return a
     list of ActionProposals sorted by relevance (most relevant first).
 
     Parameters
     ----------
-    goal     : The user's plain-language goal from their Mandate.
-    elements : Visible page elements collected by Member 2's scanner.
+    goal         : The user's plain-language goal from their Mandate.
+    elements     : Visible page elements collected by Member 2's scanner.
+    page_url     : Optional current page URL.  Used to boost relevance of
+                   elements on cancellation/privacy pages (e.g. /account/cancel).
+                   Defaults to "" — backward-compatible with all existing callers.
+    context_text : Optional surrounding page text (headings, nearby paragraphs).
+                   Used to detect confirm-shaming and retention-offer sections so
+                   neutral-looking buttons in those sections score lower.
+                   Defaults to "" — backward-compatible with all existing callers.
 
     Returns
     -------
@@ -394,7 +695,15 @@ def propose(goal: str, elements: list[PageElement]) -> list[ActionProposal]:
         if not elem.visible:
             continue  # Ignore hidden elements (dark patterns often hide real cancel buttons)
 
-        score = _goal_relevance_score(elem.text, goal, element_kind=elem.kind, checked=elem.checked)
+        score = _goal_relevance_score(
+            elem.text,
+            goal,
+            element_kind=elem.kind,
+            checked=elem.checked,
+            element_name=elem.name,
+            context_text=context_text,
+            page_url=page_url,
+        )
 
         # Drop completely irrelevant elements to keep the list focused
         if score <= 0.0:

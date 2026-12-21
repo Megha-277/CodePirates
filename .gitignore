@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+.env
+evidence/
+exports/
+frontend/node_modules/
+frontend/dist/

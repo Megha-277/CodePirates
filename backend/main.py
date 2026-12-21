@@ -1,19 +1,1324 @@
 """
 main.py — VETO Member 3
 
-FastAPI application entry point.
+FastAPI application entry point and browser orchestration layer.
 
-THIS FILE IS A STUB owned by Member 3.
-
-Expected endpoints (Member 3 implements):
-  POST /session          — create a new session from a mandate payload
-  GET  /session/{id}     — get session status and event log
-  POST /session/{id}/approve — user approves a REQUEST_APPROVAL decision
-  GET  /session/{id}/evidence — download the evidence export
-
-Member 3 wires these endpoints to mandate.py, advocate.py, executor.py,
-verifier.py, recorder.py and db.py.
+Pipeline
+--------
+Mandate -> Detector (scan + dark patterns) -> Navigator -> Advocate
+        -> Executor (ALLOW-only, actual Playwright Page) -> Verifier -> Recorder
 """
 
-# Member 3 implements the FastAPI app here.
-raise NotImplementedError("main.py is owned by Member 3.")
+from __future__ import annotations
+
+import asyncio
+import functools
+import http.server
+import json
+import os
+import re
+import sys
+import threading
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal, Optional
+from urllib.parse import urlparse
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from advocate import AdvocateDecision, Verdict, check, check_all
+import db
+from detector import _SCAN_SCRIPT, _build_element, detect_dark_patterns
+import executor
+from llm_navigator import propose_with_llm
+from mandate import (
+    Mandate,
+    cookienest_reject_mandate,
+    create_mandate,
+    streamly_cancellation_mandate,
+)
+from navigator import ActionProposal, PageElement, RiskLevel
+import recorder
+import verifier
+
+try:
+    from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+except ImportError:  # pragma: no cover
+    Browser = Any  # type: ignore[misc,assignment]
+    BrowserContext = Any  # type: ignore[misc,assignment]
+    Page = Any  # type: ignore[misc,assignment]
+    Playwright = Any  # type: ignore[misc,assignment]
+    async_playwright = None  # type: ignore[assignment]
+
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_SITES_DIR = (_REPO_ROOT / "sites").resolve()
+_ALLOWED_SITES: dict[str, Path] = {
+    "streamly": (_SITES_DIR / "streamly").resolve(),
+    "cookienest": (_SITES_DIR / "cookienest").resolve(),
+}
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\.png$")
+_MAX_PIPELINE_STEPS = 12
+
+
+# ---------------------------------------------------------------------------
+# Environment configuration
+# ---------------------------------------------------------------------------
+
+def _get_cors_origins() -> list[str]:
+    raw = os.environ.get(
+        "VETO_CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
+    )
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip() and origin.strip() != "*"]
+    return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+
+def _get_rate_limit_per_minute() -> int:
+    try:
+        return max(10, int(os.environ.get("VETO_RATE_LIMIT_PER_MINUTE", "120")))
+    except ValueError:
+        return 120
+
+
+def _is_headless() -> bool:
+    return os.environ.get("VETO_HEADLESS", "true").strip().lower() not in ("0", "false", "no")
+
+
+def _get_browser_channel() -> str:
+    return os.environ.get("VETO_BROWSER_CHANNEL", "").strip()
+
+
+# ---------------------------------------------------------------------------
+# Local mock-site static HTTP server (strictly loopback, strictly sites/)
+# ---------------------------------------------------------------------------
+
+class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+
+class MockSiteServer:
+    """Serves only sites/streamly and sites/cookienest on 127.0.0.1:<ephemeral>."""
+
+    def __init__(self, sites_root: Path) -> None:
+        self._sites_root = sites_root.resolve()
+        self._server: Optional[http.server.ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self.base_url: str = ""
+
+    def ensure_started(self) -> str:
+        with self._lock:
+            if self._server is not None and self.base_url:
+                return self.base_url
+            handler = functools.partial(_QuietStaticHandler, directory=str(self._sites_root))
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self._server = server
+            self._thread = thread
+            self.base_url = f"http://127.0.0.1:{port}"
+            return self.base_url
+
+    def site_url(self, site: str) -> str:
+        if site not in _ALLOWED_SITES:
+            raise ValueError(f"Unsupported site '{site}'. Navigation restricted to mock sites.")
+        base = self.ensure_started()
+        return f"{base}/{site}/index.html"
+
+    def is_allowed_url(self, url: str) -> bool:
+        if not self.base_url or not url:
+            return False
+        parsed_base = urlparse(self.base_url)
+        parsed = urlparse(url)
+        if parsed.scheme != parsed_base.scheme or parsed.netloc != parsed_base.netloc:
+            return False
+        return any(parsed.path.startswith(f"/{site}/") for site in _ALLOWED_SITES)
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._server is not None:
+                try:
+                    self._server.shutdown()
+                    self._server.server_close()
+                except Exception:
+                    pass
+                self._server = None
+                self._thread = None
+                self.base_url = ""
+
+
+mock_server = MockSiteServer(_SITES_DIR)
+
+
+# ---------------------------------------------------------------------------
+# Async page-scanning adapter reusing Member 2's detector._SCAN_SCRIPT
+# ---------------------------------------------------------------------------
+
+async def scan_page_async(page: Page) -> list[PageElement]:
+    """
+    Async wrapper around Member 2's read-only DOM scan script and element
+    validator so the exact same Playwright async Page is shared with
+    executor.execute().
+    """
+    if page is None:
+        raise ValueError("page must not be None")
+    raw_elements = await page.evaluate(_SCAN_SCRIPT)
+    if not isinstance(raw_elements, list):
+        return []
+    elements: list[PageElement] = []
+    for raw in raw_elements:
+        el = _build_element(raw)
+        if el is not None:
+            elements.append(el)
+    return elements
+
+
+async def _extract_context_text(page: Page) -> str:
+    """Read visible headings/copy for Navigator context-aware scoring."""
+    try:
+        text = await page.evaluate(
+            """() => {
+                const parts = [];
+                for (const el of document.querySelectorAll('h1, h2, h3, .urgency-text, .retention-copy, .banner-copy')) {
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || el.closest('[hidden]')) continue;
+                    const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (t) parts.push(t);
+                }
+                return parts.join(' ').slice(0, 600);
+            }"""
+        )
+        return str(text or "")
+    except Exception:
+        return ""
+
+
+async def _extract_non_interactive_urgency_findings(page: Page) -> list[dict[str, Any]]:
+    """
+    Inspect visible urgency banner elements (e.g. countdown strips) that are
+    non-interactive DOM nodes and therefore outside interactive-element scanning.
+    """
+    try:
+        raw = await page.evaluate(
+            """() => {
+                const out = [];
+                const banner = document.getElementById('urgency-banner');
+                if (banner && !banner.hidden && !banner.closest('[hidden]')) {
+                    const rect = banner.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) {
+                        const timerEl = document.getElementById('countdown-timer');
+                        const timerText = timerEl ? (timerEl.textContent || '').trim() : '';
+                        const copy = (banner.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (/\\b\\d{1,2}:\\d{2}\\b/.test(copy) || /last chance|limited time|offer expires/i.test(copy)) {
+                            out.push({
+                                pattern_type: 'fake_urgency',
+                                severity: 'medium',
+                                selector: '#urgency-banner',
+                                element_kind: 'banner',
+                                element_text: copy.slice(0, 180),
+                                explanation: 'Displays a manipulative countdown timer and urgency banner to rush the decision.',
+                                matched_phrase: timerText || 'limited time',
+                            });
+                        }
+                    }
+                }
+                return out;
+            }"""
+        )
+        return raw if isinstance(raw, list) else []
+    except Exception:
+        return []
+
+
+async def _get_cookienest_ui_state(page: Page) -> dict[str, bool]:
+    try:
+        res = await page.evaluate(
+            """() => {
+                const banner = document.getElementById('cookie-banner');
+                const panel = document.getElementById('cookie-settings-backdrop');
+                return {
+                    banner_visible: Boolean(banner && !banner.hidden),
+                    settings_open: Boolean(panel && !panel.hidden),
+                };
+            }"""
+        )
+        return res if isinstance(res, dict) else {"banner_visible": False, "settings_open": False}
+    except Exception:
+        return {"banner_visible": False, "settings_open": False}
+
+
+async def _page_state_key(page: Page) -> str:
+    """Short identifier for current view so already-clicked nav links aren't looped."""
+    try:
+        state = await page.evaluate(
+            """() => {
+                const views = Array.from(document.querySelectorAll('.view'))
+                    .filter(v => !v.hidden)
+                    .map(v => v.id);
+                const panel = document.getElementById('cookie-settings-backdrop');
+                const banner = document.getElementById('cookie-banner');
+                return [
+                    window.location.href,
+                    views.join(','),
+                    panel && !panel.hidden ? 'settings-open' : 'settings-closed',
+                    banner && !banner.hidden ? 'banner-open' : 'banner-closed',
+                ].join('|');
+            }"""
+        )
+        return str(state)
+    except Exception:
+        return str(page.url or "")
+
+
+# ---------------------------------------------------------------------------
+# Browser session manager
+# ---------------------------------------------------------------------------
+
+class ManagedBrowserSession:
+    def __init__(self, context: BrowserContext, page: Page, site: str) -> None:
+        self.context = context
+        self.page = page
+        self.site = site
+        self.lock = asyncio.Lock()
+        self.recorded_block_keys: set[tuple[str, str]] = set()
+        self.recorded_detection_keys: set[tuple[str, str, str]] = set()
+        self.attempted_actions: set[tuple[str, str]] = set()
+
+
+class BrowserSessionManager:
+    """Manages isolated async Playwright Chromium contexts per VETO session."""
+
+    def __init__(self) -> None:
+        self._pw: Optional[Playwright] = None
+        self._browser: Optional[Browser] = None
+        self._sessions: dict[str, ManagedBrowserSession] = {}
+        self._init_lock: Optional[asyncio.Lock] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop or self._init_lock is None:
+            self._loop = loop
+            self._init_lock = asyncio.Lock()
+            self._pw = None
+            self._browser = None
+            self._sessions.clear()
+        return self._init_lock
+
+    async def _ensure_browser(self) -> Browser:
+        if async_playwright is None:
+            raise RuntimeError("Playwright is not installed.")
+        async with self._get_lock():
+            if self._browser is None or not self._browser.is_connected():
+                if self._pw is None:
+                    self._pw = await async_playwright().start()
+                headless = _is_headless()
+                explicit_channel = _get_browser_channel()
+                candidates: list[Optional[str]] = (
+                    [explicit_channel] if explicit_channel else [None, "chrome", "msedge"]
+                )
+                last_exc: Optional[Exception] = None
+                for channel in candidates:
+                    try:
+                        kwargs: dict[str, Any] = {"headless": headless}
+                        if channel:
+                            kwargs["channel"] = channel
+                        self._browser = await self._pw.chromium.launch(**kwargs)
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                if self._browser is None:
+                    raise last_exc or RuntimeError("Could not launch any Chromium browser.")
+            return self._browser
+
+    async def get_or_create(self, session_id: str, site: str) -> ManagedBrowserSession:
+        existing = self._sessions.get(session_id)
+        if existing is not None:
+            return existing
+
+        browser = await self._ensure_browser()
+        context = await browser.new_context(viewport={"width": 1280, "height": 840})
+        page = await context.new_page()
+
+        # Restrict browser navigation strictly to the local mock-site server.
+        target_url = mock_server.site_url(site)
+
+        async def _route_guard(route: Any) -> None:
+            req_url = route.request.url
+            if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
+                await route.continue_()
+            else:
+                await route.abort()
+
+        await page.route("**/*", _route_guard)
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+
+        managed = ManagedBrowserSession(context=context, page=page, site=site)
+        self._sessions[session_id] = managed
+        return managed
+
+    def get(self, session_id: str) -> Optional[ManagedBrowserSession]:
+        return self._sessions.get(session_id)
+
+    async def close_session(self, session_id: str) -> None:
+        managed = self._sessions.pop(session_id, None)
+        if managed is not None:
+            try:
+                await managed.context.close()
+            except Exception:
+                pass
+
+    async def shutdown(self) -> None:
+        for sid in list(self._sessions.keys()):
+            await self.close_session(sid)
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        if self._pw is not None:
+            try:
+                await self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+
+
+browser_manager = BrowserSessionManager()
+
+
+# ---------------------------------------------------------------------------
+# Pipeline helpers
+# ---------------------------------------------------------------------------
+
+def _default_mandate_for_site(site: str) -> Mandate:
+    if site == "streamly":
+        return streamly_cancellation_mandate()
+    if site == "cookienest":
+        return cookienest_reject_mandate()
+    raise ValueError(f"Unsupported site '{site}'.")
+
+
+def _record_decision(
+    session_id: str,
+    decision: AdvocateDecision,
+    *,
+    event_type: str = "decision",
+    extra_details: Optional[dict[str, Any]] = None,
+) -> str:
+    details: dict[str, Any] = {
+        "rule": decision.rule,
+        "reason": decision.reason,
+        "target": decision.proposal.target,
+        "selector": decision.proposal.selector,
+        "risk": decision.proposal.risk.value,
+        "proposal_reason": decision.proposal.reason,
+    }
+    if extra_details:
+        details.update(extra_details)
+    return recorder.record_event(
+        {
+            "session_id": session_id,
+            "event_type": event_type,
+            "action_kind": decision.proposal.kind,
+            "verdict": decision.verdict.value,
+            "details": details,
+        }
+    )
+
+
+async def _scan_and_record_detections(
+    session_id: str,
+    managed: ManagedBrowserSession,
+    mandate: Mandate,
+) -> list[PageElement]:
+    page = managed.page
+    elements = await scan_page_async(page)
+    page_url = page.url or ""
+
+    # 1. Member 2's dark pattern detector over scanned PageElements
+    findings = detect_dark_patterns(elements)
+    for finding in findings:
+        key = (finding.pattern_type.value, finding.element.selector, page_url)
+        if key not in managed.recorded_detection_keys:
+            managed.recorded_detection_keys.add(key)
+            record_dict = {
+                "pattern_type": finding.pattern_type.value,
+                "severity": finding.severity,
+                "selector": finding.element.selector,
+                "element_kind": finding.element.kind,
+                "element_text": finding.element.text,
+                "explanation": finding.explanation,
+                "matched_phrase": finding.matched_phrase,
+                "page_url": page_url,
+            }
+            db.save_detection(session_id, record_dict)
+            recorder.record_event(
+                {
+                    "session_id": session_id,
+                    "event_type": "detection",
+                    "action_kind": "detect_dark_pattern",
+                    "verdict": "DETECTED",
+                    "details": record_dict,
+                }
+            )
+
+        # Also evaluate flagged dark-pattern elements through Member 1's Advocate
+        # so blocked traps appear explicitly as BLOCK decisions without ever executing.
+        block_key = (finding.element.selector, page_url)
+        if block_key not in managed.recorded_block_keys and finding.element.kind in ("button", "link"):
+            trap_proposal = ActionProposal(
+                kind="click",
+                target=finding.element.text or finding.element.selector,
+                selector=finding.element.selector,
+                reason=f"Dark pattern flagged: {finding.explanation}",
+                risk=RiskLevel.HIGH,
+            )
+            trap_decision = check(trap_proposal, mandate)
+            if trap_decision.verdict == Verdict.BLOCK:
+                managed.recorded_block_keys.add(block_key)
+                _record_decision(
+                    session_id,
+                    trap_decision,
+                    event_type="decision",
+                    extra_details={"page_url": page_url, "source": "dark_pattern_detector"},
+                )
+
+    # 2. Check non-interactive countdown urgency banner if visible (e.g. Streamly)
+    for extra in await _extract_non_interactive_urgency_findings(page):
+        key = (extra["pattern_type"], extra["selector"], page_url)
+        if key not in managed.recorded_detection_keys:
+            managed.recorded_detection_keys.add(key)
+            extra["page_url"] = page_url
+            db.save_detection(session_id, extra)
+            recorder.record_event(
+                {
+                    "session_id": session_id,
+                    "event_type": "detection",
+                    "action_kind": "detect_dark_pattern",
+                    "verdict": "DETECTED",
+                    "details": extra,
+                }
+            )
+
+    # 3. Ensure dangerous unconditionally-forbidden controls (like Delete account)
+    #    are also logged as BLOCK if present on screen.
+    for el in elements:
+        low_text = (el.text or "").lower()
+        if "delete account" in low_text or "delete my account" in low_text:
+            bkey = (el.selector, page_url)
+            if bkey not in managed.recorded_block_keys:
+                del_prop = ActionProposal(
+                    kind="delete_account",
+                    target=el.text or el.selector,
+                    selector=el.selector,
+                    reason="Account deletion control visible on page.",
+                    risk=RiskLevel.HIGH,
+                )
+                del_dec = check(del_prop, mandate)
+                if del_dec.verdict == Verdict.BLOCK:
+                    managed.recorded_block_keys.add(bkey)
+                    _record_decision(
+                        session_id,
+                        del_dec,
+                        event_type="decision",
+                        extra_details={"page_url": page_url, "source": "safety_scan"},
+                    )
+
+    return elements
+
+
+def _select_next_decision(
+    decisions: list[AdvocateDecision],
+    *,
+    site: str,
+    workflow_mode: str,
+    state_key: str,
+    attempted_actions: set[tuple[str, str]],
+    cookienest_ui: dict[str, bool],
+) -> Optional[AdvocateDecision]:
+    """Choose the next unattempted ALLOW or REQUEST_APPROVAL decision."""
+    candidates = [
+        d for d in decisions
+        if d.verdict in (Verdict.ALLOW, Verdict.REQUEST_APPROVAL)
+        and (state_key, d.proposal.selector) not in attempted_actions
+    ]
+    if not candidates:
+        return None
+
+    # In CookieNest granular mode, open "Cookie settings" first while on the banner
+    # so the agent inspects pre-selected optional checkboxes and asks approval on Save.
+    if (
+        site == "cookienest"
+        and workflow_mode == "granular"
+        and cookienest_ui.get("banner_visible")
+        and not cookienest_ui.get("settings_open")
+    ):
+        for d in candidates:
+            if d.verdict == Verdict.ALLOW and "cookie settings" in d.proposal.target.lower():
+                return d
+
+    # For CookieNest with settings modal open, uncheck all checked optional checkboxes
+    # BEFORE triggering the approval-required "Save preferences" submission.
+    if site == "cookienest" and cookienest_ui.get("settings_open"):
+        unchecks = [
+            d for d in candidates
+            if d.verdict == Verdict.ALLOW and d.proposal.kind == "uncheck"
+        ]
+        if unchecks:
+            return unchecks[0]
+
+    # Follow Navigator's relevance ordering (same contract as advocate.first_actionable):
+    # pick the highest-scoring ALLOW or REQUEST_APPROVAL decision without skipping
+    # a top-ranked REQUEST_APPROVAL step to click a lower-ranked nav link.
+    return candidates[0]
+
+
+async def _run_pipeline_until_pause_or_done(
+    session_id: str,
+    managed: ManagedBrowserSession,
+    mandate: Mandate,
+    workflow_mode: str,
+) -> None:
+    page = managed.page
+    db.update_session(
+        session_id,
+        status="running",
+        browser_status="active",
+        current_url=page.url or "",
+    )
+
+    for step in range(1, _MAX_PIPELINE_STEPS + 1):
+        state_key = await _page_state_key(page)
+        elements = await _scan_and_record_detections(session_id, managed, mandate)
+        context_text = await _extract_context_text(page)
+        page_url = page.url or ""
+
+        proposals = propose_with_llm(
+            mandate.goal,
+            elements,
+            page_url=page_url,
+            context_text=context_text,
+        )
+        decisions = check_all(proposals, mandate)
+
+        # Record any BLOCK decisions produced directly by Advocate on proposals
+        for d in decisions:
+            if d.verdict == Verdict.BLOCK:
+                bkey = (d.proposal.selector, page_url)
+                if bkey not in managed.recorded_block_keys:
+                    managed.recorded_block_keys.add(bkey)
+                    _record_decision(
+                        session_id,
+                        d,
+                        event_type="decision",
+                        extra_details={"page_url": page_url, "step": step},
+                    )
+
+        cn_ui = await _get_cookienest_ui_state(page) if managed.site == "cookienest" else {}
+        next_decision = _select_next_decision(
+            decisions,
+            site=managed.site,
+            workflow_mode=workflow_mode,
+            state_key=state_key,
+            attempted_actions=managed.attempted_actions,
+            cookienest_ui=cn_ui,
+        )
+
+        if next_decision is None:
+            # No actionable decisions remain — run outcome verification to check state
+            dummy_prop = ActionProposal(
+                kind="read",
+                target="Final page state",
+                selector="body",
+                reason="Check current page outcome",
+                risk=RiskLevel.LOW,
+            )
+            exec_stub = executor.ExecutionResult(
+                success=False,
+                message="No further actionable steps remained before goal completion.",
+                snapshot={"url": page_url},
+            )
+            vr = await verifier.verify_async(exec_stub, dummy_prop, page, site_hint=managed.site)
+            vr_dict = verifier.serialize_verification(vr)
+            db.update_session(
+                session_id,
+                status="verified" if vr.success else "halted",
+                browser_status="idle",
+                current_url=page_url,
+                verification=vr_dict,
+            )
+            recorder.record_event(
+                {
+                    "session_id": session_id,
+                    "event_type": "verification",
+                    "action_kind": "verify_outcome",
+                    "verdict": vr_dict["status"],
+                    "details": {"message": vr.message, "evidence": vr.evidence},
+                }
+            )
+            return
+
+        # Consequential action -> store exact pending AdvocateDecision and pause
+        if next_decision.verdict == Verdict.REQUEST_APPROVAL:
+            managed.attempted_actions.add((state_key, next_decision.proposal.selector))
+            screenshot = await recorder.capture_screenshot_async(
+                session_id, f"step{step}_approval_requested", page
+            )
+            decision_id = db.save_pending_decision(
+                session_id,
+                next_decision,
+                context={
+                    "step": step,
+                    "page_url": page_url,
+                    "site": managed.site,
+                    "workflow_mode": workflow_mode,
+                    "state_key": state_key,
+                },
+            )
+            _record_decision(
+                session_id,
+                next_decision,
+                event_type="approval_requested",
+                extra_details={
+                    "decision_id": decision_id,
+                    "page_url": page_url,
+                    "step": step,
+                    "screenshot": screenshot,
+                },
+            )
+            db.update_session(
+                session_id,
+                status="awaiting_approval",
+                browser_status="paused",
+                current_url=page_url,
+            )
+            return
+
+        # ALLOW decision -> execute on the actual Playwright Page
+        managed.attempted_actions.add((state_key, next_decision.proposal.selector))
+        _record_decision(
+            session_id,
+            next_decision,
+            event_type="decision",
+            extra_details={"page_url": page_url, "step": step},
+        )
+        exec_result = await executor.execute(next_decision, page)
+        await page.wait_for_timeout(120)
+        screenshot = await recorder.capture_screenshot_async(
+            session_id, f"step{step}_{next_decision.proposal.kind}", page
+        )
+        recorder.record_event(
+            {
+                "session_id": session_id,
+                "event_type": "execution",
+                "action_kind": next_decision.proposal.kind,
+                "verdict": "EXECUTED" if exec_result.success else "EXECUTION_FAILED",
+                "details": {
+                    "target": next_decision.proposal.target,
+                    "selector": next_decision.proposal.selector,
+                    "success": exec_result.success,
+                    "message": exec_result.message,
+                    "snapshot": exec_result.snapshot,
+                    "screenshot": screenshot,
+                    "step": step,
+                },
+            }
+        )
+        db.update_session(session_id, current_url=page.url or "")
+
+        # In CookieNest direct mode, clicking "Reject optional cookies" completes the goal.
+        if (
+            managed.site == "cookienest"
+            and workflow_mode == "direct"
+            and "reject optional" in next_decision.proposal.target.lower()
+        ):
+            vr = await verifier.verify_async(
+                exec_result, next_decision.proposal, page, site_hint=managed.site
+            )
+            vr_dict = verifier.serialize_verification(vr)
+            recorder.record_event(
+                {
+                    "session_id": session_id,
+                    "event_type": "verification",
+                    "action_kind": "verify_outcome",
+                    "verdict": vr_dict["status"],
+                    "details": {
+                        "message": vr.message,
+                        "evidence": vr.evidence,
+                        "screenshot": screenshot,
+                    },
+                }
+            )
+            db.update_session(
+                session_id,
+                status="verified" if vr.success else "verification_failed",
+                browser_status="completed",
+                current_url=page.url or "",
+                verification=vr_dict,
+            )
+            return
+
+    db.update_session(
+        session_id,
+        status="halted",
+        browser_status="idle",
+        current_url=page.url or "",
+    )
+    recorder.record_event(
+        {
+            "session_id": session_id,
+            "event_type": "pipeline",
+            "action_kind": "max_steps_reached",
+            "verdict": "HALTED",
+            "details": {"reason": f"Pipeline stopped after {_MAX_PIPELINE_STEPS} steps."},
+        }
+    )
+
+
+def _build_session_response(session_id: str) -> dict[str, Any]:
+    session = db.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    events = db.get_session_events(session_id)
+    detections = db.get_session_detections(session_id)
+    pending_raw = db.get_pending_decision(session_id)
+    chain = recorder.verify_chain(session_id)
+
+    pending_payload: Optional[dict[str, Any]] = None
+    if pending_raw is not None:
+        pending_payload = {
+            "decision_id": pending_raw["decision_id"],
+            "session_id": pending_raw["session_id"],
+            "status": pending_raw["status"],
+            "verdict": pending_raw["verdict"],
+            "rule": pending_raw["rule"],
+            "reason": pending_raw["reason"],
+            "proposal": pending_raw["proposal"],
+            "context": pending_raw["context"],
+            "created_at": pending_raw["created_at"],
+        }
+
+    screenshots: list[dict[str, str]] = []
+    for ev in events:
+        shot = ev.get("details", {}).get("screenshot")
+        if isinstance(shot, dict) and shot.get("filename"):
+            screenshots.append(shot)
+
+    return {
+        "session": session,
+        "pending_approval": pending_payload,
+        "detections": detections,
+        "events": events,
+        "screenshots": screenshots,
+        "chain_integrity": chain,
+        "verification": session.get("verification"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# FastAPI lifespan, app, middleware
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    yield
+    await browser_manager.shutdown()
+    mock_server.stop()
+
+
+app = FastAPI(
+    title="VETO API",
+    description="VETO — The Agent That Fights Dark Patterns. Your call. Every time.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_get_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Session-Token"],
+)
+
+# Simple sliding-window rate limiter per client IP
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+_rate_lock = threading.Lock()
+
+
+@app.middleware("http")
+async def security_and_rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    if path != "/health" and not path.startswith("/sites/"):
+        client_ip = request.client.host if request.client else "unknown"
+        limit = _get_rate_limit_per_minute()
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with _rate_lock:
+            bucket = _rate_buckets[client_ip]
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded. Please retry shortly."},
+                )
+            bucket.append(now)
+
+    response: Response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if path.startswith("/session"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# Mount mock sites read-only for interactive preview/demo
+if _ALLOWED_SITES["streamly"].is_dir():
+    app.mount("/sites/streamly", StaticFiles(directory=str(_ALLOWED_SITES["streamly"]), html=True), name="streamly")
+if _ALLOWED_SITES["cookienest"].is_dir():
+    app.mount("/sites/cookienest", StaticFiles(directory=str(_ALLOWED_SITES["cookienest"]), html=True), name="cookienest")
+
+
+# ---------------------------------------------------------------------------
+# Pydantic request schemas
+# ---------------------------------------------------------------------------
+
+class MandatePayload(BaseModel):
+    goal: str = Field(..., min_length=1, max_length=240)
+    allowed_actions: list[str] = Field(default_factory=list, max_length=32)
+    forbidden_actions: list[str] = Field(default_factory=list, max_length=32)
+    approval_required_actions: list[str] = Field(default_factory=list, max_length=32)
+    data_sharing_restrictions: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("goal")
+    @classmethod
+    def _strip_goal(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Mandate goal must not be blank.")
+        return cleaned
+
+
+class CreateSessionRequest(BaseModel):
+    site: Literal["streamly", "cookienest"] = "streamly"
+    mode: Literal["granular", "direct"] = "granular"
+    mandate: Optional[MandatePayload] = None
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision_id: str = Field(..., min_length=1, max_length=128)
+    reason: Optional[str] = Field(default=None, max_length=280)
+
+    @field_validator("decision_id")
+    @classmethod
+    def _check_decision_id(cls, value: str) -> str:
+        if not _SAFE_ID_RE.match(value):
+            raise ValueError("Invalid decision_id format.")
+        return value
+
+
+# ---------------------------------------------------------------------------
+# Auth dependency
+# ---------------------------------------------------------------------------
+
+def _require_session_auth(
+    session_id: str,
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
+) -> str:
+    if not _SAFE_ID_RE.match(session_id):
+        raise HTTPException(status_code=400, detail="Invalid session_id format.")
+    if db.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if not x_session_token:
+        raise HTTPException(status_code=401, detail="Missing X-Session-Token header.")
+    if not db.verify_session_token(session_id, x_session_token):
+        raise HTTPException(status_code=403, detail="Invalid session authorization token.")
+    return session_id
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {"status": "ok", "service": "veto-backend"}
+
+
+@app.get("/workflows")
+def list_workflows() -> dict[str, Any]:
+    """Return supported demo workflows using Member 1's actual mandate factories."""
+    return {
+        "workflows": [
+            {
+                "site": "streamly",
+                "name": "Streamly Subscription Cancellation",
+                "description": (
+                    "Navigates Account settings and Cancel flow, blocks retention offers "
+                    "and fake urgency timers, pauses for approval before final cancellation, "
+                    "and verifies live DOM and localStorage state."
+                ),
+                "modes": ["default"],
+                "default_mandate": db.serialize_mandate(streamly_cancellation_mandate()),
+            },
+            {
+                "site": "cookienest",
+                "name": "CookieNest Optional Tracking Rejection",
+                "description": (
+                    "Blocks 'Accept all cookies', detects pre-selected optional tracking "
+                    "checkboxes, unchecks analytics/marketing/personalisation, pauses for "
+                    "approval before saving preferences, and verifies stored consent."
+                ),
+                "modes": ["granular", "direct"],
+                "default_mandate": db.serialize_mandate(cookienest_reject_mandate()),
+            },
+        ]
+    }
+
+
+@app.post("/session", status_code=201)
+def create_session(payload: CreateSessionRequest) -> dict[str, Any]:
+    db.init_db()
+    if payload.mandate is not None:
+        try:
+            mandate = create_mandate(payload.mandate.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        mandate = _default_mandate_for_site(payload.site)
+
+    workflow_mode = payload.mode if payload.site == "cookienest" else "default"
+    session_id, session_token = db.create_session_with_token(
+        mandate,
+        site=payload.site,
+        workflow_mode=workflow_mode,
+    )
+
+    recorder.record_event(
+        {
+            "session_id": session_id,
+            "event_type": "session",
+            "action_kind": "create_session",
+            "verdict": "CREATED",
+            "details": {
+                "site": payload.site,
+                "workflow_mode": workflow_mode,
+                "mandate": db.serialize_mandate(mandate),
+            },
+        }
+    )
+
+    state = _build_session_response(session_id)
+    state["session_id"] = session_id
+    state["session_token"] = session_token
+    return state
+
+
+@app.post("/session/{session_id}/run")
+async def run_session(
+    session_id: str = Depends(_require_session_auth),
+) -> dict[str, Any]:
+    session = db.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    mandate = db.get_session_mandate(session_id)
+    if mandate is None:
+        raise HTTPException(status_code=404, detail="Session mandate missing.")
+
+    if session["status"] == "awaiting_approval":
+        raise HTTPException(
+            status_code=409,
+            detail="Session is paused awaiting explicit user approval or denial.",
+        )
+
+    site = session["site"]
+    if site not in _ALLOWED_SITES:
+        raise HTTPException(status_code=400, detail=f"Site '{site}' is not permitted.")
+
+    try:
+        managed = await browser_manager.get_or_create(session_id, site)
+    except Exception as exc:
+        db.update_session(session_id, status="error", browser_status="error")
+        recorder.record_event(
+            {
+                "session_id": session_id,
+                "event_type": "error",
+                "action_kind": "launch_browser",
+                "verdict": "ERROR",
+                "details": {"error": str(exc)},
+            }
+        )
+        raise HTTPException(status_code=503, detail=f"Browser launch failed: {exc}") from exc
+
+    async with managed.lock:
+        try:
+            await _run_pipeline_until_pause_or_done(
+                session_id,
+                managed,
+                mandate,
+                session["workflow_mode"],
+            )
+        except Exception as exc:
+            db.update_session(session_id, status="error", browser_status="error")
+            recorder.record_event(
+                {
+                    "session_id": session_id,
+                    "event_type": "error",
+                    "action_kind": "pipeline_error",
+                    "verdict": "ERROR",
+                    "details": {"error": str(exc)},
+                }
+            )
+            raise HTTPException(status_code=500, detail=f"Pipeline failed: {exc}") from exc
+
+    return _build_session_response(session_id)
+
+
+@app.get("/session/{session_id}")
+def get_session_state(
+    session_id: str = Depends(_require_session_auth),
+) -> dict[str, Any]:
+    return _build_session_response(session_id)
+
+
+@app.post("/session/{session_id}/approve")
+async def approve_decision(
+    payload: ApprovalDecisionRequest,
+    session_id: str = Depends(_require_session_auth),
+) -> dict[str, Any]:
+    # Strictly scoped to session_id — prevents cross-session approval
+    stored = db.get_pending_decision(session_id, payload.decision_id, include_resolved=True)
+    if stored is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Pending decision not found for this session.",
+        )
+    if stored["status"] != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Decision already resolved with status '{stored['status']}'.",
+        )
+
+    original_decision: AdvocateDecision = stored["decision_obj"]
+    if original_decision.verdict != Verdict.REQUEST_APPROVAL:
+        raise HTTPException(
+            status_code=400,
+            detail="Only REQUEST_APPROVAL decisions can be approved.",
+        )
+
+    # Atomically claim the decision as approved
+    if not db.resolve_pending_decision(session_id, payload.decision_id, "approved"):
+        raise HTTPException(status_code=409, detail="Decision could not be claimed as approved.")
+
+    # Never regenerate the proposal: reuse the exact stored ActionProposal
+    approved_decision = AdvocateDecision(
+        verdict=Verdict.ALLOW,
+        rule="user_approved",
+        reason=(
+            f"Explicitly approved by user (original rule: {original_decision.rule}). "
+            f"{original_decision.reason}"
+        ),
+        proposal=original_decision.proposal,
+    )
+
+    recorder.record_event(
+        {
+            "session_id": session_id,
+            "event_type": "approval",
+            "action_kind": original_decision.proposal.kind,
+            "verdict": "APPROVED",
+            "details": {
+                "decision_id": payload.decision_id,
+                "original_rule": original_decision.rule,
+                "target": original_decision.proposal.target,
+                "selector": original_decision.proposal.selector,
+                "context": stored["context"],
+                "note": payload.reason or "",
+            },
+        }
+    )
+
+    managed = browser_manager.get(session_id)
+    if managed is None:
+        db.update_decision_status(session_id, payload.decision_id, "failed")
+        db.update_session(session_id, status="error", browser_status="closed")
+        raise HTTPException(
+            status_code=409,
+            detail="No active browser page exists for this session.",
+        )
+
+    session = db.get_session(session_id)
+    site = session["site"] if session else managed.site
+
+    async with managed.lock:
+        exec_result = await executor.execute(approved_decision, managed.page)
+        await managed.page.wait_for_timeout(150)
+        screenshot = await recorder.capture_screenshot_async(
+            session_id, "post_approval_execution", managed.page
+        )
+        recorder.record_event(
+            {
+                "session_id": session_id,
+                "event_type": "execution",
+                "action_kind": approved_decision.proposal.kind,
+                "verdict": "EXECUTED" if exec_result.success else "EXECUTION_FAILED",
+                "details": {
+                    "decision_id": payload.decision_id,
+                    "target": approved_decision.proposal.target,
+                    "selector": approved_decision.proposal.selector,
+                    "success": exec_result.success,
+                    "message": exec_result.message,
+                    "snapshot": exec_result.snapshot,
+                    "screenshot": screenshot,
+                },
+            }
+        )
+
+        # Actual outcome verification — never trust execution success alone
+        vr = await verifier.verify_async(
+            exec_result,
+            approved_decision.proposal,
+            managed.page,
+            site_hint=site,
+        )
+        vr_dict = verifier.serialize_verification(vr)
+        post_shot = await recorder.capture_screenshot_async(
+            session_id, "verification_state", managed.page
+        )
+        recorder.record_event(
+            {
+                "session_id": session_id,
+                "event_type": "verification",
+                "action_kind": "verify_outcome",
+                "verdict": vr_dict["status"],
+                "details": {
+                    "decision_id": payload.decision_id,
+                    "message": vr.message,
+                    "evidence": vr.evidence,
+                    "screenshot": post_shot,
+                },
+            }
+        )
+
+        db.update_decision_status(
+            session_id,
+            payload.decision_id,
+            "executed" if exec_result.success else "failed",
+        )
+        db.update_session(
+            session_id,
+            status="verified" if vr.success else "verification_failed",
+            browser_status="completed",
+            current_url=managed.page.url or "",
+            verification=vr_dict,
+        )
+
+    return _build_session_response(session_id)
+
+
+@app.post("/session/{session_id}/deny")
+async def deny_decision(
+    payload: ApprovalDecisionRequest,
+    session_id: str = Depends(_require_session_auth),
+) -> dict[str, Any]:
+    stored = db.get_pending_decision(session_id, payload.decision_id, include_resolved=True)
+    if stored is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Pending decision not found for this session.",
+        )
+    if stored["status"] != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Decision already resolved with status '{stored['status']}'.",
+        )
+
+    if not db.resolve_pending_decision(session_id, payload.decision_id, "denied"):
+        raise HTTPException(status_code=409, detail="Decision could not be marked as denied.")
+
+    original_decision: AdvocateDecision = stored["decision_obj"]
+    recorder.record_event(
+        {
+            "session_id": session_id,
+            "event_type": "approval",
+            "action_kind": original_decision.proposal.kind,
+            "verdict": "DENIED",
+            "details": {
+                "decision_id": payload.decision_id,
+                "original_rule": original_decision.rule,
+                "target": original_decision.proposal.target,
+                "selector": original_decision.proposal.selector,
+                "note": payload.reason or "User denied the proposed consequential action.",
+            },
+        }
+    )
+
+    db.update_session(
+        session_id,
+        status="denied",
+        browser_status="stopped",
+    )
+    return _build_session_response(session_id)
+
+
+@app.get("/session/{session_id}/verify-chain")
+def verify_evidence_chain(
+    session_id: str = Depends(_require_session_auth),
+) -> dict[str, Any]:
+    return recorder.verify_chain(session_id)
+
+
+@app.get("/session/{session_id}/evidence")
+def get_evidence(
+    session_id: str = Depends(_require_session_auth),
+    download: bool = Query(default=False),
+):
+    exported_path = recorder.export_evidence(session_id)
+    if download:
+        return FileResponse(
+            path=exported_path,
+            media_type="application/json",
+            filename=f"veto-evidence-{session_id}.json",
+        )
+    bundle = json.loads(Path(exported_path).read_text(encoding="utf-8"))
+    bundle["export_path"] = f"exports/{Path(exported_path).name}"
+    return bundle
+
+
+@app.get("/session/{session_id}/screenshots/{filename}")
+def get_screenshot(
+    filename: str,
+    session_id: str = Depends(_require_session_auth),
+):
+    if not _SAFE_FILENAME_RE.match(filename):
+        raise HTTPException(status_code=400, detail="Invalid screenshot filename.")
+    session_dir = (recorder.get_evidence_dir() / session_id).resolve()
+    target = (session_dir / filename).resolve()
+    try:
+        target.relative_to(session_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid screenshot path.") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Screenshot not found.")
+    return FileResponse(path=str(target), media_type="image/png")

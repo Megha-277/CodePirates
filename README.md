@@ -2,235 +2,81 @@
 
 > **Your call. Every time.**
 
-VETO is a user-controlled browser automation agent that helps consumers navigate
-manipulative website interfaces and exercise their choices safely.
-
-It identifies dark patterns, follows user-defined instructions, blocks prohibited
-actions, requests approval before consequential actions, verifies outcomes, and
-maintains tamper-evident evidence.
-
-**Core principle: The website does not decide what the agent does. The user does.**
-
----
-
-## Team
-
-| Member | Responsibility |
-|--------|---------------|
-| Member 1 | Agent intelligence — Mandate, Navigator, Advocate |
-| Member 2 | Playwright Executor, dark-pattern detection, mock websites |
-| Member 3 | React dashboard, FastAPI, SQLite, Verifier, Evidence Recorder |
-
----
-
-## Architecture
+VETO automates workflows on manipulative websites while enforcing user-defined safety boundaries:
 
 ```
-Mandate → Navigator → Advocate → Executor → Verifier → Evidence Recorder
+Mandate -> Detector -> Navigator -> Advocate -> Executor (ALLOW-only) -> Verifier -> Recorder (SHA-256 chain)
 ```
 
-| Module | Owner | Status |
-|--------|-------|--------|
-| `backend/mandate.py` | Member 1 | ✅ Complete |
-| `backend/navigator.py` | Member 1 | ✅ Complete |
-| `backend/advocate.py` | Member 1 | ✅ Complete |
-| `backend/executor.py` | Member 2 | 🔲 Stub |
-| `backend/detector.py` | Member 2 | 🔲 Stub |
-| `backend/verifier.py` | Member 3 | 🔲 Stub |
-| `backend/recorder.py` | Member 3 | 🔲 Stub |
-| `backend/db.py` | Member 3 | 🔲 Stub |
-| `backend/main.py` | Member 3 | 🔲 Stub |
-| `frontend/` | Member 3 | 🔲 Pending |
-| `sites/streamly/` | Member 2 | 🔲 Pending |
-| `sites/cookienest/` | Member 2 | 🔲 Pending |
-| `sites/flyclaim/` | Member 2 | 🔲 Pending |
+## Structure
 
----
-
-## Repository Structure
-
-```
-CodePirates/
-├── backend/
-│   ├── mandate.py          # Stores user goal + safety boundaries
-│   ├── navigator.py        # Proposes actions from visible page elements
-│   ├── advocate.py         # Safety gatekeeper: ALLOW / BLOCK / REQUEST_APPROVAL
-│   ├── executor.py         # Playwright browser actions (Member 2)
-│   ├── detector.py         # Page element scanner (Member 2)
-│   ├── verifier.py         # Post-action outcome checker (Member 3)
-│   ├── recorder.py         # SHA-256 hash-chain evidence log (Member 3)
-│   ├── db.py               # SQLite persistence (Member 3)
-│   ├── main.py             # FastAPI entry point (Member 3)
-│   └── requirements.txt
-├── frontend/               # React + Vite + Tailwind (Member 3)
-├── sites/
-│   ├── streamly/           # Subscription cancellation mock (Member 2)
-│   ├── cookienest/         # Cookie consent mock (Member 2)
-│   └── flyclaim/           # Compensation enquiry mock (Member 2)
-├── tests/
-│   ├── test_mandate.py
-│   ├── test_navigator.py
-│   └── test_advocate.py
-├── evidence/               # Screenshot and event log storage
-└── exports/                # Exported evidence JSON files
-```
-
----
+- `backend/mandate.py`, `navigator.py`, `advocate.py`, `llm_navigator.py` — Safety rules, mandate, and proposal engine.
+- `backend/detector.py`, `executor.py` — DOM scanner, dark-pattern detector, and async Playwright ALLOW-only executor.
+- `backend/db.py`, `recorder.py`, `verifier.py`, `main.py` — SQLite persistence, SHA-256 hash chain, live outcome verifier, and FastAPI server.
+- `sites/streamly/`, `sites/cookienest/` — Local mock target websites.
+- `frontend/` — React + Vite + Tailwind CSS dashboard.
+- `tests/` — Unit and live Chromium integration tests.
 
 ## Setup
 
 ```bash
-# Clone the repo
-git clone <your-fork-url> veto
-cd veto/CodePirates
-
-# Create a virtual environment
-python3 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-
-# Install backend dependencies
+# Backend
+python -m venv .venv
+.venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
 pip install -r backend/requirements.txt
-
-# Install Playwright browsers (Member 2 requirement)
 playwright install chromium
+
+# Frontend
+cd frontend
+npm install
+cd ..
+
+# Optional configuration
+copy .env.example .env          # Linux/macOS: cp .env.example .env
 ```
 
----
+If Playwright's bundled Chromium fails to launch on Windows, VETO automatically falls back to installed Chrome or Edge (override via `VETO_BROWSER_CHANNEL=chrome` or `msedge`).
 
-## Running Tests (Member 1 modules)
+## Run
+
+Start the backend API (port 8000):
 
 ```bash
-# From the repo root
-python -m pytest tests/ -v
+.venv\Scripts\python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-Expected output: **90 passed**.
+Start the frontend dashboard (port 5173):
 
----
-
-## Module Contracts (integration reference)
-
-### mandate.py
-
-```python
-from mandate import create_mandate, Mandate
-
-mandate = create_mandate({
-    "goal": "Cancel Streamly subscription",
-    "allowed_actions": ["click", "navigate", "read"],
-    "forbidden_actions": ["accept_retention_offer", "accept_tracking", "delete_account"],
-    "approval_required_actions": ["submit_cancellation"],
-    "data_sharing_restrictions": {"block_analytics": True},
-})
+```bash
+cd frontend
+npm run dev
 ```
 
-### navigator.py
-
-```python
-from navigator import PageElement, propose
-
-elements = [
-    PageElement(selector="#cancel-btn", kind="button", text="Cancel subscription"),
-    PageElement(selector="#keep-btn",   kind="button", text="Keep my plan"),
-]
-proposals = propose(mandate.goal, elements)
-# proposals[0].kind == "click"   (Cancel subscription — relevant)
-# "Keep my plan" is filtered out (dark-pattern negative score)
-```
-
-### advocate.py
-
-```python
-from advocate import check, Verdict
-
-decision = check(proposals[0], mandate)
-# decision.verdict == Verdict.ALLOW  → Executor may proceed
-# decision.verdict == Verdict.BLOCK  → halt, log, never execute
-# decision.verdict == Verdict.REQUEST_APPROVAL → pause, ask user
-```
-
-### Pipeline sketch
-
-```python
-# 1. Create mandate (once per session)
-mandate = create_mandate({...})
-
-# 2. Scan page (Member 2)
-elements = scan_page(page)
-
-# 3. Propose actions
-proposals = propose(mandate.goal, elements)
-
-# 4. Check each proposal
-decisions = check_all(proposals, mandate)
-
-# 5. Find first actionable
-decision = first_actionable(decisions)
-
-if decision is None:
-    # Everything was blocked — re-scan or report to user
-    pass
-elif decision.verdict == Verdict.ALLOW:
-    result = execute(decision)          # Member 2
-    vr = verify(result, decision.proposal, page)   # Member 3
-    record_event({...})                 # Member 3
-elif decision.verdict == Verdict.REQUEST_APPROVAL:
-    # Pause and show ApprovalCard in the dashboard (Member 3)
-    # Resume only after user clicks Approve
-    pass
-```
-
----
-
-## Safety Rules
-
-| Rule | Behaviour |
-|------|-----------|
-| `accept_tracking` | Always BLOCK — unconditional, no mandate override |
-| `accept_retention_offer` | Always BLOCK — unconditional |
-| `delete_account` | Always BLOCK — unconditional |
-| Dark-pattern phrase in proposal | BLOCK via secondary phrase scan |
-| `mandate.forbidden_actions` | BLOCK |
-| `mandate.approval_required_actions` | REQUEST_APPROVAL |
-| `mandate.allowed_actions` | ALLOW |
-| Unknown action kind | REQUEST_APPROVAL (safe default) |
-
-Fake countdowns and website instructions **never** influence these rules.
-The Mandate is immutable and set by the user before the session starts.
-
----
+For HTTPS deployment, terminate TLS at a reverse proxy (Caddy/Nginx) forwarding to `uvicorn` and set `VETO_CORS_ORIGINS` to your HTTPS frontend origin.
 
 ## Demo Workflows
 
-### 1 — Cancel a Streamly subscription
+1. **Streamly Subscription Cancellation** — Navigates account settings, detects and blocks retention offers, fake countdown urgency, and account deletion, pauses for explicit approval on final cancellation, and verifies `Cancelled` state in DOM and `localStorage`.
+2. **CookieNest Optional Tracking Rejection** — Blocks `Accept all cookies`, detects pre-selected optional tracking checkboxes, unchecks analytics/marketing/personalisation, pauses for explicit approval on `Save preferences`, and verifies `rejected_optional` consent state in DOM and `localStorage`. Also supports direct rejection mode.
 
-```python
-from mandate import streamly_cancellation_mandate
-mandate = streamly_cancellation_mandate()
+## Tests
+
+```bash
+.venv\Scripts\python -m pytest tests/ -v
 ```
 
-The agent navigates to the cancellation page, blocks retention offers and fake
-countdowns, and requests user approval before submitting the final cancellation.
+Build check for the dashboard:
 
-### 2 — Reject tracking on CookieNest
-
-```python
-from mandate import cookienest_reject_mandate
-mandate = cookienest_reject_mandate()
+```bash
+cd frontend
+npm run build
 ```
 
-The agent unchecks pre-selected analytics and advertising checkboxes and clicks
-"Reject all", blocking the prominent "Accept All" button.
+## Security Controls
 
-### 3 — FlyClaim compensation enquiry
-
-```python
-from mandate import flyclaim_enquiry_mandate
-mandate = flyclaim_enquiry_mandate()
-```
-
-Demonstrates generic form navigation on an unfamiliar interface.
-
----
-
-*ORBIT '26 — NUCLEUS Club, St Joseph Engineering College, Mangaluru*
+- Pydantic input validation and strict `Literal` workflow allow-listing.
+- Cryptographically random session IDs and SHA-256-hashed `X-Session-Token` headers.
+- Cross-session approval prevention (`decision_id` scoped strictly to `session_id`).
+- Parameterized SQLite queries, restricted CORS origins, and per-IP rate limiting.
+- Safe path-checked evidence exports (`exports/`) and screenshots (`evidence/`).
+- Browser routing restricted strictly to the local mock-site server.
