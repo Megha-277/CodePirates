@@ -270,6 +270,8 @@ def _validate_live_only(sel: str, page) -> None:
 
     Raises StaleElementError on any failure.
     """
+    if not sel or not sel.strip():
+        raise StaleElementError(f"Selector {sel!r} is empty or blank.")
     locator = page.locator(sel)
     count = locator.count()
     if count == 0:
@@ -282,8 +284,30 @@ def _validate_live_only(sel: str, page) -> None:
         raise StaleElementError(f"Element {sel!r} is disabled.")
 
 
-def _capture_snapshot(page, proposal) -> dict:
-    """Capture a best-effort JSON-serialisable snapshot of the page state."""
+def _capture_snapshot(
+    page,
+    proposal,
+    *,
+    element_still_present: Optional[bool] = None,
+    value_applied: Optional[bool] = None,
+    checked_after: Optional[bool] = None,
+) -> dict:
+    """
+    Capture a best-effort JSON-serialisable snapshot of the page state.
+
+    Optional action-specific fields
+    --------------------------------
+    element_still_present : bool
+        Whether the acted-on element is still visible after the action.
+        Set on successful click / navigate / submit actions.
+    value_applied : bool
+        For fill_field: True when a non-None value was written to the input.
+        False when the action was rejected because value was None.
+    checked_after : bool
+        For check / uncheck: the element's actual checked state after the
+        action completes.  Queried live from the page so the snapshot is
+        evidence, not just intent.
+    """
     snapshot: dict[str, Any] = {
         "timestamp":   datetime.now(timezone.utc).isoformat(),
         "url":         "",
@@ -300,6 +324,12 @@ def _capture_snapshot(page, proposal) -> dict:
             snapshot["title"] = page.title()
         except Exception:
             pass
+    if element_still_present is not None:
+        snapshot["element_still_present"] = element_still_present
+    if value_applied is not None:
+        snapshot["value_applied"] = value_applied
+    if checked_after is not None:
+        snapshot["checked_after"] = checked_after
     return snapshot
 
 
@@ -334,7 +364,7 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
     - The candidate element is re-validated before every action.
     - Stale candidates are never re-resolved by text or alternative selector.
     - navigate kind performs a click on the link — never invents a URL.
-    - fill_field uses proposal.value; empty string used if value is None.
+    - fill_field requires proposal.value to be a non-None string; None → ExecutionResult(success=False).
     - No arbitrary browser commands or LLM-generated selectors.
     """
 
@@ -355,13 +385,7 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
         return ExecutionResult(
             success=False,
             message="execute() requires a Playwright Page object for ALLOW decisions.",
-            snapshot={
-                "timestamp":   datetime.now(timezone.utc).isoformat(),
-                "url":         "",
-                "title":       "",
-                "action_kind": decision.proposal.kind,
-                "selector":    decision.proposal.selector,
-            },
+            snapshot=_capture_snapshot(None, decision.proposal),
         )
 
     proposal = decision.proposal
@@ -391,21 +415,81 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
         _validate_live_only(sel, page)
 
     # ------------------------------------------------------------------
+    # fill_field: a None value means the pipeline has not supplied the
+    # text to type.  Silently using "" would corrupt the field.  Fail
+    # explicitly so the caller knows to set proposal.value first.
+    # ------------------------------------------------------------------
+    if kind == "fill_field" and proposal.value is None:
+        return ExecutionResult(
+            success=False,
+            message=(
+                f"fill_field on {sel!r} requires proposal.value to be set; "
+                "got None. Set the value before passing to execute()."
+            ),
+            snapshot=_capture_snapshot(page, proposal, value_applied=False),
+        )
+
+    # ------------------------------------------------------------------
     # Action dispatch
     # ------------------------------------------------------------------
     try:
         if kind in ("click", "navigate", "submit_form", "submit_cancellation"):
             # navigate: click the link — never invent a destination URL.
             page.click(sel)
+            # Best-effort: check whether the element is still in the DOM
+            # after the click (navigations remove it; that is expected).
+            try:
+                still_present = page.locator(sel).is_visible()
+            except Exception:
+                still_present = False
+            return ExecutionResult(
+                success=True,
+                message=f"Action {kind!r} on {sel!r} ({proposal.target!r}) completed.",
+                snapshot=_capture_snapshot(
+                    page, proposal, element_still_present=still_present
+                ),
+            )
 
         elif kind == "check":
             page.check(sel)
+            try:
+                checked_state = page.locator(sel).is_checked()
+            except Exception:
+                checked_state = True  # check() succeeded, assume checked
+            return ExecutionResult(
+                success=True,
+                message=f"Action {kind!r} on {sel!r} ({proposal.target!r}) completed.",
+                snapshot=_capture_snapshot(page, proposal, checked_after=checked_state),
+            )
 
         elif kind == "uncheck":
             page.uncheck(sel)
+            try:
+                checked_state = page.locator(sel).is_checked()
+            except Exception:
+                checked_state = False  # uncheck() succeeded, assume unchecked
+            return ExecutionResult(
+                success=True,
+                message=f"Action {kind!r} on {sel!r} ({proposal.target!r}) completed.",
+                snapshot=_capture_snapshot(page, proposal, checked_after=checked_state),
+            )
 
         elif kind == "fill_field":
-            page.fill(sel, proposal.value or "")
+            # value is guaranteed non-None here (guarded above)
+            # <select> elements use select_option(); everything else uses fill().
+            try:
+                tag = page.locator(sel).evaluate("el => el.tagName.toLowerCase()")
+            except Exception:
+                tag = ""
+            if tag == "select":
+                page.select_option(sel, proposal.value)
+            else:
+                page.fill(sel, proposal.value)
+            return ExecutionResult(
+                success=True,
+                message=f"Action {kind!r} on {sel!r} ({proposal.target!r}) completed.",
+                snapshot=_capture_snapshot(page, proposal, value_applied=True),
+            )
 
     except StaleElementError:
         raise
@@ -416,8 +500,9 @@ def execute(decision: AdvocateDecision, page=None) -> ExecutionResult:
             snapshot=_capture_snapshot(page, proposal),
         )
 
+    # Should not be reached — all supported kinds are handled above.
     return ExecutionResult(
-        success=True,
-        message=f"Action {kind!r} on {sel!r} ({proposal.target!r}) completed.",
+        success=False,
+        message=f"Unhandled action kind {kind!r}.",
         snapshot=_capture_snapshot(page, proposal),
     )

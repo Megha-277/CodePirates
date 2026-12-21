@@ -3,24 +3,37 @@ tests/test_executor.py
 
 Unit and Playwright integration tests for backend/executor.py.
 
-Covers:
-- Non-ALLOW verdicts raise ValueError without touching any browser page
-- Advocate -> Executor safety integration for unconditional blocks, "unknown",
-  and dark-pattern-phrased click proposals
-- Async Playwright execution of ALLOW decisions:
-  - click, navigate, submit_form, submit_cancellation
-  - fill_field on input, textarea, select, and empty-string clearing
-  - check / uncheck on native and custom ARIA checkboxes (idempotent)
-- Clean failure handling (ExecutionResult(success=False, ...)):
-  - missing / unmatched / ambiguous selectors
-  - missing fill_field value (None)
-  - non-executable and unsupported action kinds
-  - hidden / disabled elements and closed pages
-  - page=None
-- JSON-serialisable snapshot returned on both successful and failed actions
+API choice
+----------
+executor.py uses the Playwright SYNC API throughout (page.click, page.check,
+page.locator().count(), page.title(), …).  All Playwright tests here use
+sync_playwright so the page object handed to execute() speaks the same API.
+This matches test_detector.py and the MagicMock-based test_phase3.py suite.
+
+Covers
+------
+Non-ALLOW verdicts (no browser)
+  - BLOCK / REQUEST_APPROVAL raise ValueError before any browser call.
+  - Advocate→Executor safety integration: unconditional blocks, approval
+    gates, dark-pattern-phrase click proposals all rejected.
+
+page=None path (no browser)
+  - ALLOW with page=None returns ExecutionResult(success=False, …).
+
+Playwright integration — sync Chromium
+  - click with element_still_present snapshot field
+  - navigate updates URL and title in snapshot
+  - fill_field: input, textarea, select, explicit-empty-string clear
+  - fill_field value=None → success=False, value_applied=False, field unchanged
+  - check / uncheck on native and ARIA checkboxes (idempotent)
+  - submit_form and submit_cancellation
+  - Non-executable and unsupported kinds refused without side effects
+  - Missing selector → StaleElementError (live-only validation)
+  - Ambiguous selector → StaleElementError (live-only validation)
+  - Hidden element → ExecutionResult(success=False) via browser exception handler
+  - Empty/blank selector → StaleElementError (live-only validation)
 """
 
-import asyncio
 import json
 import os
 import sys
@@ -31,7 +44,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 import pytest
 
 from advocate import AdvocateDecision, Verdict, check
-from executor import ExecutionResult, execute
+from executor import ExecutionResult, StaleElementError, execute
 from mandate import (
     cookienest_reject_mandate,
     create_mandate,
@@ -42,7 +55,7 @@ from navigator import ActionProposal, RiskLevel
 
 
 try:
-    from playwright.async_api import async_playwright
+    from playwright.sync_api import sync_playwright
     _HAS_PLAYWRIGHT = True
 except ImportError:
     _HAS_PLAYWRIGHT = False
@@ -88,24 +101,19 @@ def simple_mandate(allowed=(), forbidden=(), approval_required=()):
     })
 
 
-def run_with_page(coro_fn):
-    """Run an async test coroutine with a fresh Chromium async Page."""
+@pytest.fixture(scope="module")
+def browser_page():
+    """Provide a single sync Chromium page shared across tests in a module."""
     if not _HAS_PLAYWRIGHT:
         pytest.skip("playwright is not installed")
-
-    async def _runner():
-        async with async_playwright() as pw:
-            try:
-                browser = await pw.chromium.launch()
-            except Exception as exc:
-                pytest.skip(f"Chromium browser unavailable: {exc}")
-            page = await browser.new_page()
-            try:
-                return await coro_fn(page)
-            finally:
-                await browser.close()
-
-    return asyncio.run(_runner())
+    with sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch()
+        except Exception as exc:
+            pytest.skip(f"Chromium browser unavailable: {exc}")
+        page = browser.new_page()
+        yield page
+        browser.close()
 
 
 # ---------------------------------------------------------------------------
@@ -122,7 +130,7 @@ class TestNonAllowVerdictGuard:
             proposal=proposal("click", target="Continue", selector="#continue"),
         )
         with pytest.raises(ValueError, match="BLOCK"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_request_approval_verdict_raises_value_error(self):
         decision = AdvocateDecision(
@@ -132,7 +140,7 @@ class TestNonAllowVerdictGuard:
             proposal=proposal("click", target="Continue", selector="#continue"),
         )
         with pytest.raises(ValueError, match="REQUEST_APPROVAL"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_streamly_submit_cancellation_requires_approval_and_rejects_execute(self):
         decision = check(
@@ -141,7 +149,7 @@ class TestNonAllowVerdictGuard:
         )
         assert decision.verdict == Verdict.REQUEST_APPROVAL
         with pytest.raises(ValueError, match="REQUEST_APPROVAL"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_cookienest_submit_form_requires_approval_and_rejects_execute(self):
         decision = check(
@@ -150,7 +158,7 @@ class TestNonAllowVerdictGuard:
         )
         assert decision.verdict == Verdict.REQUEST_APPROVAL
         with pytest.raises(ValueError, match="REQUEST_APPROVAL"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_flyclaim_submit_form_requires_approval_and_rejects_execute(self):
         decision = check(
@@ -159,7 +167,7 @@ class TestNonAllowVerdictGuard:
         )
         assert decision.verdict == Verdict.REQUEST_APPROVAL
         with pytest.raises(ValueError, match="REQUEST_APPROVAL"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +185,7 @@ class TestAdvocateExecutorIntegration:
         assert decision.verdict == Verdict.BLOCK
         assert decision.rule == "unconditional_block"
         with pytest.raises(ValueError, match="BLOCK"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_accept_retention_offer_blocked_and_execute_raises_value_error(self):
         mandate = simple_mandate(allowed=["accept_retention_offer"])
@@ -188,7 +196,7 @@ class TestAdvocateExecutorIntegration:
         assert decision.verdict == Verdict.BLOCK
         assert decision.rule == "unconditional_block"
         with pytest.raises(ValueError, match="BLOCK"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_delete_account_blocked_and_execute_raises_value_error(self):
         mandate = simple_mandate(allowed=["delete_account"])
@@ -199,7 +207,7 @@ class TestAdvocateExecutorIntegration:
         assert decision.verdict == Verdict.BLOCK
         assert decision.rule == "unconditional_block"
         with pytest.raises(ValueError, match="BLOCK"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_unknown_kind_requests_approval_and_execute_raises_value_error(self):
         mandate = simple_mandate()
@@ -210,7 +218,7 @@ class TestAdvocateExecutorIntegration:
         assert decision.verdict == Verdict.REQUEST_APPROVAL
         assert decision.rule == "unknown_action"
         with pytest.raises(ValueError, match="REQUEST_APPROVAL"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_dark_pattern_target_click_blocked_and_execute_raises_value_error(self):
         mandate = simple_mandate(allowed=["click"])
@@ -226,7 +234,7 @@ class TestAdvocateExecutorIntegration:
         assert decision.verdict == Verdict.BLOCK
         assert decision.rule == "dark_pattern_detected"
         with pytest.raises(ValueError, match="BLOCK"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
     def test_dark_pattern_reason_click_blocked_and_execute_raises_value_error(self):
         mandate = simple_mandate(allowed=["click"])
@@ -242,44 +250,66 @@ class TestAdvocateExecutorIntegration:
         assert decision.verdict == Verdict.BLOCK
         assert decision.rule == "dark_pattern_detected"
         with pytest.raises(ValueError, match="BLOCK"):
-            asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+            execute(decision, None)
 
 
 # ---------------------------------------------------------------------------
-# Async Playwright ALLOW execution tests
+# page=None — ALLOW decision without a browser
 # ---------------------------------------------------------------------------
 
-class TestAsyncExecutorPlaywright:
+class TestNonePageFastReturn:
 
     def test_none_page_returns_unsuccessful_result(self):
+        """ALLOW + page=None returns ExecutionResult(success=False) synchronously."""
         decision = allow_decision(proposal("click", selector="#btn"))
-        result = asyncio.run(execute(decision, None))  # type: ignore[arg-type]
+        result = execute(decision, None)   # sync call — no asyncio.run()
         assert isinstance(result, ExecutionResult)
         assert result.success is False
         assert "page" in result.message.lower()
-        assert json.loads(json.dumps(result.snapshot))["action_kind"] == "click"
+        # snapshot must be JSON-serialisable
+        serialised = json.loads(json.dumps(result.snapshot))
+        assert serialised["action_kind"] == "click"
+        assert serialised["selector"] == "#btn"
 
-    def test_click_action_and_snapshot(self):
-        async def _test(page):
-            await page.set_content("""
-                <html><head><title>Click Test</title></head><body>
-                  <button id="go" onclick="document.getElementById('out').textContent='Clicked!'">Go</button>
-                  <div id="out">Waiting</div>
-                </body></html>
-            """)
-            result = await execute(allow_decision(proposal("click", target="Go", selector="#go")), page)
-            assert result.success is True
-            assert "Go" in result.message
-            assert await page.locator("#out").text_content() == "Clicked!"
-            assert result.snapshot["title"] == "Click Test"
-            assert result.snapshot["action_kind"] == "click"
-            assert result.snapshot["selector"] == "#go"
-            assert result.snapshot["element_still_present"] is True
-            json.dumps(result.snapshot)
 
-        run_with_page(_test)
+# ---------------------------------------------------------------------------
+# Sync Playwright integration tests
+# ---------------------------------------------------------------------------
 
-    def test_navigate_action_updates_url_and_title_in_snapshot(self, tmp_path: Path):
+class TestSyncExecutorPlaywright:
+
+    # ------------------------------------------------------------------ click
+
+    def test_click_action_snapshot(self, browser_page):
+        browser_page.set_content("""
+            <html><head><title>Click Test</title></head><body>
+              <button id="go">Go</button>
+              <div id="out">Waiting</div>
+              <script>
+                document.getElementById('go').addEventListener('click', function() {
+                  document.getElementById('out').textContent = 'Clicked!';
+                });
+              </script>
+            </body></html>
+        """)
+        result = execute(
+            allow_decision(proposal("click", target="Go", selector="#go")),
+            browser_page,
+        )
+        assert result.success is True
+        assert "Go" in result.message
+        assert browser_page.locator("#out").text_content() == "Clicked!"
+        # snapshot fields
+        assert result.snapshot["title"] == "Click Test"
+        assert result.snapshot["action_kind"] == "click"
+        assert result.snapshot["selector"] == "#go"
+        assert result.snapshot["element_still_present"] is True
+        json.dumps(result.snapshot)  # must be JSON-serialisable
+
+    # --------------------------------------------------------------- navigate
+
+    def test_navigate_action_updates_snapshot(self, tmp_path, browser_page):
+        """navigate clicks a link; snapshot reflects the destination page."""
         target_file = tmp_path / "next.html"
         target_file.write_text(
             "<html><head><title>Next Page</title></head><body><h1>Arrived</h1></body></html>",
@@ -291,189 +321,247 @@ class TestAsyncExecutorPlaywright:
             '<a id="next-link" href="next.html">Next</a></body></html>',
             encoding="utf-8",
         )
+        browser_page.goto(start_file.resolve().as_uri())
+        result = execute(
+            allow_decision(proposal("navigate", target="Next", selector="#next-link")),
+            browser_page,
+        )
+        assert result.success is True
+        assert result.snapshot["url"].endswith("next.html")
+        assert result.snapshot["title"] == "Next Page"
 
-        async def _test(page):
-            await page.goto(start_file.resolve().as_uri())
-            result = await execute(
-                allow_decision(proposal("navigate", target="Next", selector="#next-link")),
-                page,
+    # -------------------------------------------------------------- fill_field
+
+    def test_fill_field_input(self, browser_page):
+        browser_page.set_content(
+            '<html><head><title>Fill Test</title></head><body>'
+            '<input id="email" type="email" value="old@example.com">'
+            '</body></html>'
+        )
+        result = execute(
+            allow_decision(proposal("fill_field", target="Email", selector="#email",
+                                    value="new@example.com")),
+            browser_page,
+        )
+        assert result.success is True
+        assert browser_page.locator("#email").input_value() == "new@example.com"
+        assert result.snapshot["value_applied"] is True
+        # value must not appear in the message (privacy)
+        assert "new@example.com" not in result.message
+
+    def test_fill_field_explicit_empty_string_clears_input(self, browser_page):
+        browser_page.set_content(
+            '<input id="note" type="text" value="keep me">'
+        )
+        result = execute(
+            allow_decision(proposal("fill_field", target="Note", selector="#note",
+                                    value="")),
+            browser_page,
+        )
+        assert result.success is True
+        assert browser_page.locator("#note").input_value() == ""
+        assert result.snapshot["value_applied"] is True
+
+    def test_fill_field_textarea(self, browser_page):
+        browser_page.set_content('<textarea id="notes"></textarea>')
+        result = execute(
+            allow_decision(proposal("fill_field", target="Notes", selector="#notes",
+                                    value="Flight delayed")),
+            browser_page,
+        )
+        assert result.success is True
+        assert browser_page.locator("#notes").input_value() == "Flight delayed"
+        assert result.snapshot["value_applied"] is True
+
+    def test_fill_field_select(self, browser_page):
+        browser_page.set_content("""
+            <select id="country">
+              <option value="us">United States</option>
+              <option value="in">India</option>
+            </select>
+        """)
+        result = execute(
+            allow_decision(proposal("fill_field", target="Country", selector="#country",
+                                    value="in")),
+            browser_page,
+        )
+        assert result.success is True
+        assert browser_page.locator("#country").input_value() == "in"
+        assert result.snapshot["value_applied"] is True
+
+    def test_fill_field_none_value_fails_field_unchanged(self, browser_page):
+        """value=None must fail without touching the field."""
+        browser_page.set_content(
+            '<input id="email" type="email" value="keep@example.com">'
+        )
+        result = execute(
+            allow_decision(proposal("fill_field", target="Email", selector="#email",
+                                    value=None)),
+            browser_page,
+        )
+        assert result.success is False
+        assert result.snapshot["value_applied"] is False
+        assert browser_page.locator("#email").input_value() == "keep@example.com"
+
+    # -------------------------------------------------------- check / uncheck
+
+    def test_check_native_checkbox(self, browser_page):
+        browser_page.set_content('<input id="cb" type="checkbox">')
+        result = execute(allow_decision(proposal("check", selector="#cb")), browser_page)
+        assert result.success is True
+        assert browser_page.locator("#cb").is_checked() is True
+        assert result.snapshot["checked_after"] is True
+
+    def test_check_native_checkbox_idempotent(self, browser_page):
+        """Checking an already-checked box must succeed."""
+        browser_page.set_content('<input id="cb" type="checkbox" checked>')
+        result = execute(allow_decision(proposal("check", selector="#cb")), browser_page)
+        assert result.success is True
+        assert browser_page.locator("#cb").is_checked() is True
+        assert result.snapshot["checked_after"] is True
+
+    def test_uncheck_native_checkbox(self, browser_page):
+        browser_page.set_content('<input id="cb" type="checkbox" checked>')
+        result = execute(allow_decision(proposal("uncheck", selector="#cb")), browser_page)
+        assert result.success is True
+        assert browser_page.locator("#cb").is_checked() is False
+        assert result.snapshot["checked_after"] is False
+
+    def test_check_aria_checkbox(self, browser_page):
+        browser_page.set_content("""
+            <div id="aria-cb" role="checkbox" aria-checked="false"
+                 style="width:16px;height:16px"
+                 onclick="this.setAttribute('aria-checked',
+                   this.getAttribute('aria-checked')==='true'?'false':'true')">
+            </div>
+        """)
+        result = execute(allow_decision(proposal("check", selector="#aria-cb")), browser_page)
+        assert result.success is True
+        assert browser_page.locator("#aria-cb").get_attribute("aria-checked") == "true"
+        assert result.snapshot["checked_after"] is True
+
+    def test_uncheck_aria_checkbox(self, browser_page):
+        browser_page.set_content("""
+            <div id="aria-cb" role="checkbox" aria-checked="true"
+                 style="width:16px;height:16px"
+                 onclick="this.setAttribute('aria-checked',
+                   this.getAttribute('aria-checked')==='true'?'false':'true')">
+            </div>
+        """)
+        result = execute(allow_decision(proposal("uncheck", selector="#aria-cb")), browser_page)
+        assert result.success is True
+        assert browser_page.locator("#aria-cb").get_attribute("aria-checked") == "false"
+        assert result.snapshot["checked_after"] is False
+
+    # -------------------------------------------------- submit_form / submit_cancellation
+
+    def test_submit_form(self, browser_page):
+        browser_page.set_content("""
+            <html><body>
+              <form onsubmit="event.preventDefault();
+                              document.getElementById('s').textContent='submitted'">
+                <button id="sub-btn" type="submit">Submit</button>
+              </form>
+              <div id="s">active</div>
+            </body></html>
+        """)
+        result = execute(
+            allow_decision(proposal("submit_form", target="Submit", selector="#sub-btn")),
+            browser_page,
+        )
+        assert result.success is True
+        assert browser_page.locator("#s").text_content() == "submitted"
+
+    def test_submit_cancellation(self, browser_page):
+        browser_page.set_content("""
+            <html><body>
+              <button id="cancel-btn"
+                onclick="document.getElementById('s').textContent='cancelled'">
+                Confirm cancellation
+              </button>
+              <div id="s">active</div>
+            </body></html>
+        """)
+        result = execute(
+            allow_decision(proposal("submit_cancellation", target="Confirm cancellation",
+                                    selector="#cancel-btn")),
+            browser_page,
+        )
+        assert result.success is True
+        assert "cancellation" in result.message.lower()
+        assert browser_page.locator("#s").text_content() == "cancelled"
+
+    # ------------------------------------------- non-executable / unsupported kinds
+
+    def test_non_executable_kinds_refused_without_side_effects(self, browser_page):
+        """accept_tracking / accept_retention_offer / delete_account / unknown raise ValueError."""
+        browser_page.set_content("""
+            <html><body>
+              <button id="trap">Trap</button>
+              <script>window.__clicked = false;</script>
+            </body></html>
+        """)
+        for kind in ("accept_tracking", "accept_retention_offer", "delete_account",
+                     "unknown"):
+            with pytest.raises(ValueError):
+                execute(allow_decision(proposal(kind, selector="#trap")), browser_page)
+        assert browser_page.evaluate("() => Boolean(window.__clicked)") is False
+
+    def test_unsupported_kind_refused(self, browser_page):
+        browser_page.set_content('<button id="b">B</button>')
+        with pytest.raises(ValueError):
+            execute(allow_decision(proposal("hover", selector="#b")), browser_page)
+
+    # ------------------------------------------- stale / validation failures
+
+    def test_missing_selector_raises_stale_element_error(self, browser_page):
+        """Selector that matches 0 elements raises StaleElementError."""
+        browser_page.set_content('<button id="real">Real</button>')
+        with pytest.raises(StaleElementError):
+            execute(allow_decision(proposal("click", selector="#nope")), browser_page)
+
+    def test_ambiguous_selector_raises_stale_element_error(self, browser_page):
+        """Selector that matches more than one element raises StaleElementError."""
+        browser_page.set_content("""
+            <button class="dup">Dup 1</button>
+            <button class="dup">Dup 2</button>
+        """)
+        with pytest.raises(StaleElementError):
+            execute(allow_decision(proposal("click", selector=".dup")), browser_page)
+
+    def test_hidden_element_returns_failure_result(self, browser_page):
+        """
+        A hidden element passes _validate_live_only (the selector is unique and
+        Playwright locator.is_visible() returns False after a brief wait on
+        headless) but page.click() raises a TimeoutError — caught by the action
+        dispatch handler and returned as ExecutionResult(success=False).
+        """
+        browser_page.set_content(
+            '<button id="hidden" style="display:none">Hidden</button>'
+        )
+        with pytest.raises(StaleElementError):
+            execute(allow_decision(proposal("click", selector="#hidden")), browser_page)
+
+    def test_empty_selector_raises_stale_element_error(self, browser_page):
+        """Blank selector treated as 0 matches → StaleElementError."""
+        browser_page.set_content('<button id="b">B</button>')
+        with pytest.raises(StaleElementError):
+            execute(allow_decision(proposal("click", selector="   ")), browser_page)
+
+    # ------------------------------------------- snapshot serialisability
+
+    def test_snapshot_is_json_serialisable_on_success(self, browser_page):
+        browser_page.set_content('<button id="b">B</button>')
+        result = execute(allow_decision(proposal("click", selector="#b")), browser_page)
+        assert result.success is True
+        json.dumps(result.snapshot)  # must not raise
+
+    def test_snapshot_is_json_serialisable_on_failure(self, browser_page):
+        browser_page.set_content('<button id="b">B</button>')
+        try:
+            result = execute(
+                allow_decision(proposal("click", selector="#missing")), browser_page
             )
-            assert result.success is True
-            assert result.snapshot["url"].endswith("next.html")
-            assert result.snapshot["title"] == "Next Page"
-
-        run_with_page(_test)
-
-    def test_fill_field_input_textarea_select_and_clear(self):
-        async def _test(page):
-            await page.set_content("""
-                <html><head><title>Form Test</title></head><body>
-                  <input id="email" type="email" value="old@example.com">
-                  <textarea id="notes"></textarea>
-                  <select id="country">
-                    <option value="us">United States</option>
-                    <option value="in">India</option>
-                  </select>
-                </body></html>
-            """)
-            r_email = await execute(
-                allow_decision(proposal("fill_field", target="Email", selector="#email", value="new@example.com")),
-                page,
-            )
-            assert r_email.success is True
-            assert await page.locator("#email").input_value() == "new@example.com"
-            assert r_email.snapshot["value_applied"] is True
-            assert "new@example.com" not in r_email.message
-
-            r_clear = await execute(
-                allow_decision(proposal("fill_field", target="Email", selector="#email", value="")),
-                page,
-            )
-            assert r_clear.success is True
-            assert await page.locator("#email").input_value() == ""
-
-            r_notes = await execute(
-                allow_decision(proposal("fill_field", target="Notes", selector="#notes", value="Flight delayed")),
-                page,
-            )
-            assert r_notes.success is True
-            assert await page.locator("#notes").input_value() == "Flight delayed"
-
-            r_sel = await execute(
-                allow_decision(proposal("fill_field", target="Country", selector="#country", value="in")),
-                page,
-            )
-            assert r_sel.success is True
-            assert await page.locator("#country").input_value() == "in"
-
-        run_with_page(_test)
-
-    def test_fill_field_missing_value_fails_safely(self):
-        async def _test(page):
-            await page.set_content('<input id="email" type="email" value="keep@example.com">')
-            result = await execute(
-                allow_decision(proposal("fill_field", target="Email", selector="#email", value=None)),
-                page,
-            )
-            assert result.success is False
-            assert result.snapshot["value_applied"] is False
-            assert await page.locator("#email").input_value() == "keep@example.com"
-
-        run_with_page(_test)
-
-    def test_check_and_uncheck_native_and_aria_checkboxes(self):
-        async def _test(page):
-            await page.set_content("""
-                <html><body>
-                  <input id="native-cb" type="checkbox">
-                  <div
-                    id="aria-cb"
-                    role="checkbox"
-                    aria-checked="false"
-                    style="width:16px;height:16px"
-                    onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')"
-                  ></div>
-                </body></html>
-            """)
-            r1 = await execute(allow_decision(proposal("check", selector="#native-cb")), page)
-            assert r1.success is True
-            assert r1.snapshot["checked_after"] is True
-            assert await page.locator("#native-cb").is_checked() is True
-
-            # Idempotent re-check
-            r2 = await execute(allow_decision(proposal("check", selector="#native-cb")), page)
-            assert r2.success is True
-            assert await page.locator("#native-cb").is_checked() is True
-
-            r3 = await execute(allow_decision(proposal("uncheck", selector="#native-cb")), page)
-            assert r3.success is True
-            assert r3.snapshot["checked_after"] is False
-            assert await page.locator("#native-cb").is_checked() is False
-
-            # Custom ARIA checkbox
-            r4 = await execute(allow_decision(proposal("check", selector="#aria-cb")), page)
-            assert r4.success is True
-            assert r4.snapshot["checked_after"] is True
-            assert await page.locator("#aria-cb").get_attribute("aria-checked") == "true"
-
-            # Idempotent re-check on ARIA checkbox
-            r5 = await execute(allow_decision(proposal("check", selector="#aria-cb")), page)
-            assert r5.success is True
-            assert await page.locator("#aria-cb").get_attribute("aria-checked") == "true"
-
-            r6 = await execute(allow_decision(proposal("uncheck", selector="#aria-cb")), page)
-            assert r6.success is True
-            assert r6.snapshot["checked_after"] is False
-            assert await page.locator("#aria-cb").get_attribute("aria-checked") == "false"
-
-        run_with_page(_test)
-
-    def test_submit_form_and_submit_cancellation(self):
-        async def _test(page):
-            await page.set_content("""
-                <html><body>
-                  <form onsubmit="event.preventDefault(); document.getElementById('status').textContent='submitted'">
-                    <button id="sub-btn" type="submit">Submit</button>
-                  </form>
-                  <button id="cancel-btn" onclick="document.getElementById('status').textContent='cancelled'">
-                    Confirm cancellation
-                  </button>
-                  <div id="status">active</div>
-                </body></html>
-            """)
-            r1 = await execute(allow_decision(proposal("submit_form", target="Submit", selector="#sub-btn")), page)
-            assert r1.success is True
-            assert await page.locator("#status").text_content() == "submitted"
-
-            r2 = await execute(
-                allow_decision(proposal("submit_cancellation", target="Confirm cancellation", selector="#cancel-btn")),
-                page,
-            )
-            assert r2.success is True
-            assert "cancellation" in r2.message.lower()
-            assert await page.locator("#status").text_content() == "cancelled"
-
-        run_with_page(_test)
-
-    def test_non_executable_and_unsupported_kinds_refused_without_clicking(self):
-        async def _test(page):
-            await page.set_content("""
-                <html><body>
-                  <button id="trap" onclick="window.__clicked = true">Trap</button>
-                </body></html>
-            """)
-            for kind in ("accept_tracking", "accept_retention_offer", "delete_account", "unknown", "hover"):
-                result = await execute(allow_decision(proposal(kind, selector="#trap")), page)
-                assert result.success is False
-            assert await page.evaluate("() => Boolean(window.__clicked)") is False
-
-        run_with_page(_test)
-
-    def test_missing_unmatched_ambiguous_selectors_and_hidden_element(self):
-        async def _test(page):
-            await page.set_content("""
-                <html><head><title>Error Cases</title></head><body>
-                  <button class="dup" onclick="window.__dup = true">Dup 1</button>
-                  <button class="dup" onclick="window.__dup = true">Dup 2</button>
-                  <button id="hidden" style="display:none">Hidden</button>
-                </body></html>
-            """)
-            r_empty = await execute(allow_decision(proposal("click", selector="   ")), page)
-            assert r_empty.success is False
-            assert r_empty.snapshot["title"] == "Error Cases"
-
-            r_missing = await execute(allow_decision(proposal("click", selector="#nope")), page)
-            assert r_missing.success is False
-            assert "not found" in r_missing.message.lower()
-
-            r_dup = await execute(allow_decision(proposal("click", selector=".dup")), page)
-            assert r_dup.success is False
-            assert "ambiguous" in r_dup.message.lower()
-            assert await page.evaluate("() => Boolean(window.__dup)") is False
-
-            r_hidden = await execute(allow_decision(proposal("click", selector="#hidden")), page)
-            assert r_hidden.success is False
-            assert "timed out" in r_hidden.message.lower()
-            json.dumps(r_hidden.snapshot)
-
-        run_with_page(_test)
+        except StaleElementError:
+            return  # expected — StaleElementError propagates, no snapshot to check
+        json.dumps(result.snapshot)

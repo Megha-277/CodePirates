@@ -483,10 +483,14 @@ class TestExecutorActionDispatch:
         execute(d, page)
         page.fill.assert_called_once_with("#btn", "BA123")
 
-    def test_fill_field_uses_empty_string_when_value_none(self):
+    def test_fill_field_value_none_returns_failure_without_calling_fill(self):
+        """fill_field with value=None must fail safely — never corrupt the field."""
         d, page = self._ready("fill_field", elem_kind="input", value=None)
-        execute(d, page)
-        page.fill.assert_called_once_with("#btn", "")
+        result = execute(d, page)
+        assert result.success is False
+        assert "value" in result.message.lower()
+        assert result.snapshot["value_applied"] is False
+        page.fill.assert_not_called()
 
     def test_submit_form_calls_page_click(self):
         d, page = self._ready("submit_form")
