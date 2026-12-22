@@ -761,6 +761,10 @@ async def execute_async(decision: AdvocateDecision, page=None) -> ExecutionResul
         if kind in ("click", "navigate", "submit_form", "submit_cancellation"):
             # navigate: click the link — never invent a destination URL.
             await locator.click(timeout=DEFAULT_TIMEOUT_MS)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=3000)
+            except Exception:
+                pass
             messages = {
                 "click": f"Clicked '{target}'.",
                 "navigate": f"Navigated via '{target}'.",

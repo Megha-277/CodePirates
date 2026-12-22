@@ -434,12 +434,110 @@ def _detect_site(url: str, title: str, site_hint: str = "") -> str:
     return ""
 
 
+_GENERIC_INSPECT_SCRIPT = r"""
+() => {
+  const h1 = document.querySelector("h1");
+  const main = document.querySelector("main, #content, #bodyContent, [role='main']") || document.body;
+  const bodyText = main ? (main.innerText || main.textContent || "").replace(/\s+/g, " ").trim().slice(0, 1200) : "";
+  const resultsCount = document.querySelectorAll(".mw-search-result-heading a, .mw-search-results li").length;
+  return {
+    url: window.location.href,
+    title: document.title || "",
+    heading: h1 ? (h1.innerText || h1.textContent || "").replace(/\s+/g, " ").trim() : "",
+    results_count: resultsCount,
+    body_excerpt: bodyText,
+  };
+}
+"""
+
+
+def _evaluate_outcome_state(
+    state: dict[str, Any],
+    result: Any,
+    expected_outcome: dict[str, Any],
+    *,
+    site_label: str = "generic",
+) -> VerificationResult:
+    """Validate observed DOM/URL/heading state against declarative outcome expectations."""
+    exec_ok = bool(getattr(result, "success", False))
+    url = str(state.get("url") or "")
+    title = str(state.get("title") or "")
+    heading = str(state.get("heading") or "")
+    body = str(state.get("body_excerpt") or "")
+
+    checks: dict[str, bool] = {"execution_completed": exec_ok}
+
+    if expected_outcome.get("url_contains"):
+        needle = str(expected_outcome["url_contains"]).lower()
+        checks["url_matches_expected"] = needle in url.lower()
+
+    if expected_outcome.get("url_not_contains"):
+        needle = str(expected_outcome["url_not_contains"]).lower()
+        checks["url_left_previous_step"] = needle not in url.lower()
+
+    if expected_outcome.get("title_contains"):
+        needle = str(expected_outcome["title_contains"]).lower()
+        checks["title_matches_expected"] = needle in title.lower()
+
+    if expected_outcome.get("heading_contains"):
+        needle = str(expected_outcome["heading_contains"]).lower()
+        checks["heading_matches_expected"] = needle in heading.lower()
+
+    if expected_outcome.get("text_contains"):
+        needle = str(expected_outcome["text_contains"]).lower()
+        checks["content_matches_expected"] = needle in body.lower()
+
+    if len(checks) == 1:
+        return VerificationResult(
+            success=False,
+            message="UNVERIFIED: No declarative outcome criteria matched this page.",
+            evidence={
+                "site": site_label,
+                "status": "UNVERIFIED",
+                "observed": {"url": url, "title": title, "heading": heading},
+                "execution_message": getattr(result, "message", ""),
+            },
+        )
+
+    all_passed = all(checks.values())
+    evidence = {
+        "site": site_label,
+        "status": "VERIFIED" if all_passed else "FAILED",
+        "checks": checks,
+        "observed": {
+            "url": url,
+            "title": title,
+            "heading": heading,
+            "results_count": state.get("results_count", 0),
+        },
+        "execution_message": getattr(result, "message", ""),
+    }
+
+    if all_passed:
+        return VerificationResult(
+            success=True,
+            message=f"VERIFIED: {site_label} outcome confirmed in live DOM ({heading or title or url}).",
+            evidence=evidence,
+        )
+
+    failed = [name for name, ok in checks.items() if not ok]
+    return VerificationResult(
+        success=False,
+        message=(
+            f"FAILED: {site_label} outcome could not be verified from actual page state "
+            f"(failed checks: {', '.join(failed)})."
+        ),
+        evidence=evidence,
+    )
+
+
 async def verify_async(
     result: Any,
     proposal: ActionProposal,
     page: Any,
     *,
     site_hint: str = "",
+    expected_outcome: Optional[dict[str, Any]] = None,
 ) -> VerificationResult:
     """
     Asynchronously inspect a live Playwright async Page to verify the actual
@@ -476,6 +574,19 @@ async def verify_async(
         state = await page.evaluate(_FLYCLAIM_INSPECT_SCRIPT)
         return _evaluate_flyclaim_state(state, result)
 
+    if expected_outcome:
+        state = await page.evaluate(_GENERIC_INSPECT_SCRIPT)
+        if any(
+            expected_outcome.get(k)
+            for k in ("url_contains", "url_not_contains", "title_contains", "heading_contains", "text_contains")
+        ):
+            return _evaluate_outcome_state(
+                state,
+                result,
+                expected_outcome,
+                site_label=site_hint or "real_site",
+            )
+
     basic_state = await page.evaluate(
         "() => ({ url: window.location.href, title: document.title })"
     )
@@ -488,6 +599,7 @@ def verify(
     page: Any,
     *,
     site_hint: str = "",
+    expected_outcome: Optional[dict[str, Any]] = None,
 ) -> VerificationResult:
     """
     Synchronous outcome verifier (matches the original verifier.py contract).
@@ -528,6 +640,19 @@ def verify(
     if site == "flyclaim":
         state = page.evaluate(_FLYCLAIM_INSPECT_SCRIPT)
         return _evaluate_flyclaim_state(state, result)
+
+    if expected_outcome:
+        state = page.evaluate(_GENERIC_INSPECT_SCRIPT)
+        if any(
+            expected_outcome.get(k)
+            for k in ("url_contains", "url_not_contains", "title_contains", "heading_contains", "text_contains")
+        ):
+            return _evaluate_outcome_state(
+                state,
+                result,
+                expected_outcome,
+                site_label=site_hint or "real_site",
+            )
 
     basic_state = page.evaluate(
         "() => ({ url: window.location.href, title: document.title })"

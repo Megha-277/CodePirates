@@ -53,10 +53,10 @@ export function resetMockSiteState(site) {
   });
 }
 
-export function createSession({ site, mode, mandate }) {
+export function createSession({ site, mode, mandate, task_inputs }) {
   return request('/session', {
     method: 'POST',
-    body: { site, mode, mandate },
+    body: { site, mode, mandate, task_inputs },
   });
 }
 

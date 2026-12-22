@@ -88,6 +88,7 @@ export default function App() {
   const [selectedSite, setSelectedSite] = useState('streamly');
   const [selectedMode, setSelectedMode] = useState('granular');
   const [draftMandate, setDraftMandate] = useState(null);
+  const [taskInputs, setTaskInputs] = useState({});
   const [mockStates, setMockStates] = useState({});
 
   const [sessionId, setSessionId] = useState('');
@@ -107,9 +108,11 @@ export default function App() {
   }, [theme]);
 
   async function refreshAllMockStates(siteList = ['streamly', 'cookienest', 'flyclaim']) {
+    const mockSites = siteList.filter((s) => s !== 'wikipedia');
+    if (mockSites.length === 0) return;
     try {
       const entries = await Promise.all(
-        siteList.map(async (site) => {
+        mockSites.map(async (site) => {
           try {
             const res = await getMockSiteState(site);
             return [site, res.state];
@@ -141,7 +144,10 @@ export default function App() {
         if (initial?.default_mandate) {
           setDraftMandate(cloneMandate(initial.default_mandate));
         }
-        refreshAllMockStates(list.map((w) => w.site));
+        setTaskInputs(initial?.default_inputs ? { ...initial.default_inputs } : {});
+        refreshAllMockStates(
+          list.filter((w) => !w.is_real_site).map((w) => w.site)
+        );
       })
       .catch((err) => {
         if (!mounted) return;
@@ -158,6 +164,7 @@ export default function App() {
     if (wf?.default_mandate) {
       setDraftMandate(cloneMandate(wf.default_mandate));
     }
+    setTaskInputs(wf?.default_inputs ? { ...wf.default_inputs } : {});
   }
 
   function handleResetMandateDefaults() {
@@ -183,10 +190,12 @@ export default function App() {
     try {
       const wf = workflows.find((w) => w.site === selectedSite);
       const mandateToSend = draftMandate || wf?.default_mandate || undefined;
+      const hasTaskInputs = Object.keys(taskInputs || {}).length > 0;
       const created = await createSession({
         site: selectedSite,
         mode: selectedSite === 'cookienest' ? selectedMode : undefined,
         mandate: mandateToSend,
+        task_inputs: hasTaskInputs ? taskInputs : undefined,
       });
       setSessionId(created.session_id);
       setSessionToken(created.session_token);
@@ -478,6 +487,23 @@ export default function App() {
               onStartSession={handleStartSession}
               onResetSession={handleResetSession}
             />
+
+            {!showSessionView && workflows.find((w) => w.site === selectedSite)?.is_real_site && (
+              <div className="rounded-xl border border-slateborder bg-graphite p-4">
+                <label className="block text-xs uppercase tracking-wider text-neutraltext mb-2">
+                  Live Website Search Query
+                </label>
+                <input
+                  type="text"
+                  value={taskInputs.search_query || ''}
+                  onChange={(e) =>
+                    setTaskInputs((prev) => ({ ...prev, search_query: e.target.value }))
+                  }
+                  placeholder="Playwright (software)"
+                  className="w-full rounded-lg border border-slateborder bg-obsidian px-3 py-2 text-sm text-ivory focus:outline-none focus:border-limeaccent"
+                />
+              </div>
+            )}
 
             <ApprovalCard
               pending={sessionData?.pending_approval || null}

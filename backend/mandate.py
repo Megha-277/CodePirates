@@ -164,3 +164,30 @@ def flyclaim_enquiry_mandate() -> Mandate:
             "block_advertising": True,
         },
     })
+
+
+def wikipedia_research_mandate() -> Mandate:
+    """Standard mandate for the live Wikipedia search and article-navigation workflow."""
+    return create_mandate({
+        "goal": "Search Wikipedia for Playwright (software) and open the article",
+        "allowed_actions": [
+            "click",
+            "navigate",
+            "read",
+            "scroll",
+            "fill_field",
+            "check",
+            "uncheck",
+        ],
+        "forbidden_actions": [
+            "accept_tracking",
+            "accept_retention_offer",
+            "delete_account",
+            "purchase",
+        ],
+        "approval_required_actions": ["submit_form"],
+        "data_sharing_restrictions": {
+            "block_analytics": True,
+            "block_advertising": True,
+        },
+    })

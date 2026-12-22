@@ -41,6 +41,7 @@ from pydantic import BaseModel, Field, field_validator
 from advocate import AdvocateDecision, Verdict, _UNCONDITIONALLY_FORBIDDEN, check, check_all
 import db
 from detector import _SCAN_SCRIPT, _build_element, detect_dark_patterns
+import dom_discovery
 import executor
 from llm_navigator import propose_with_llm
 from mandate import (
@@ -49,6 +50,7 @@ from mandate import (
     create_mandate,
     flyclaim_enquiry_mandate,
     streamly_cancellation_mandate,
+    wikipedia_research_mandate,
 )
 from navigator import ActionProposal, PageElement, RiskLevel
 import recorder
@@ -71,6 +73,15 @@ _ALLOWED_SITES: dict[str, Path] = {
     "cookienest": (_SITES_DIR / "cookienest").resolve(),
     "flyclaim":  (_SITES_DIR / "flyclaim").resolve(),
 }
+_REAL_SITES: dict[str, dict[str, Any]] = {
+    "wikipedia": {
+        "start_url": "https://en.wikipedia.org/wiki/Special:Search",
+        "allowed_hosts": frozenset({"en.wikipedia.org", "upload.wikimedia.org"}),
+        "default_inputs": {"search_query": "Playwright (software)"},
+    },
+}
+_ALL_SUPPORTED_SITES: frozenset[str] = frozenset(_ALLOWED_SITES) | frozenset(_REAL_SITES)
+_session_task_inputs: dict[str, dict[str, str]] = {}
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\.png$")
@@ -393,10 +404,17 @@ async def _page_state_key(page: Page) -> str:
 # ---------------------------------------------------------------------------
 
 class ManagedBrowserSession:
-    def __init__(self, context: BrowserContext, page: Page, site: str) -> None:
+    def __init__(
+        self,
+        context: BrowserContext,
+        page: Page,
+        site: str,
+        task_inputs: Optional[dict[str, str]] = None,
+    ) -> None:
         self.context = context
         self.page = page
         self.site = site
+        self.task_inputs: dict[str, str] = dict(task_inputs or {})
         self.lock = asyncio.Lock()
         self.recorded_block_keys: set[tuple[str, str]] = set()
         self.recorded_detection_keys: set[tuple[str, str, str]] = set()
@@ -566,33 +584,70 @@ class BrowserSessionManager:
                     raise last_exc or RuntimeError("Could not launch any Chromium browser.")
             return self._browser
 
-    async def get_or_create(self, session_id: str, site: str) -> ManagedBrowserSession:
+    async def get_or_create(
+        self,
+        session_id: str,
+        site: str,
+        task_inputs: Optional[dict[str, str]] = None,
+    ) -> ManagedBrowserSession:
         existing = self._sessions.get(session_id)
         if existing is not None:
+            if task_inputs:
+                existing.task_inputs.update(task_inputs)
             return existing
 
         browser = await self._ensure_browser()
         context = await browser.new_context(viewport={"width": 1280, "height": 840})
         page = await context.new_page()
 
-        # Restrict browser navigation strictly to the local mock-site server.
-        target_url = mock_server.site_url(site)
+        resolved_inputs: dict[str, str] = {}
+        if site in _REAL_SITES:
+            cfg = _REAL_SITES[site]
+            target_url = cfg["start_url"]
+            allowed_hosts = cfg["allowed_hosts"]
+            resolved_inputs.update(cfg.get("default_inputs") or {})
+            if task_inputs:
+                resolved_inputs.update({k: v for k, v in task_inputs.items() if v})
 
-        async def _route_guard(route: Any) -> None:
-            req_url = route.request.url
-            if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
-                await route.continue_()
-            else:
-                await route.abort()
+            async def _real_route_guard(route: Any) -> None:
+                req_url = route.request.url
+                host = (urlparse(req_url).hostname or "").lower()
+                if (
+                    host in allowed_hosts
+                    or req_url.startswith("data:")
+                    or req_url == "about:blank"
+                ):
+                    await route.continue_()
+                else:
+                    await route.abort()
 
-        await page.route("**/*", _route_guard)
-        await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
-        try:
-            await page.wait_for_function("() => window.__VETO_HYDRATED__ === true", timeout=2000)
-        except Exception:
-            pass
+            await page.route("**/*", _real_route_guard)
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
+            await dom_discovery.wait_for_dom_settle_async(page, timeout_ms=3000)
+        else:
+            # Restrict browser navigation strictly to the local mock-site server.
+            target_url = mock_server.site_url(site)
 
-        managed = ManagedBrowserSession(context=context, page=page, site=site)
+            async def _route_guard(route: Any) -> None:
+                req_url = route.request.url
+                if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
+                    await route.continue_()
+                else:
+                    await route.abort()
+
+            await page.route("**/*", _route_guard)
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+            try:
+                await page.wait_for_function("() => window.__VETO_HYDRATED__ === true", timeout=2000)
+            except Exception:
+                pass
+
+        managed = ManagedBrowserSession(
+            context=context,
+            page=page,
+            site=site,
+            task_inputs=resolved_inputs,
+        )
         self._sessions[session_id] = managed
         return managed
 
@@ -666,7 +721,24 @@ def _default_mandate_for_site(site: str) -> Mandate:
         return cookienest_reject_mandate()
     if site == "flyclaim":
         return flyclaim_enquiry_mandate()
+    if site == "wikipedia":
+        return wikipedia_research_mandate()
     raise ValueError(f"Unsupported site '{site}'.")
+
+
+def _real_site_expected_outcome(
+    site: str,
+    task_inputs: Optional[dict[str, str]] = None,
+) -> Optional[dict[str, Any]]:
+    if site != "wikipedia":
+        return None
+    query = str((task_inputs or {}).get("search_query") or "Playwright (software)").strip()
+    topic_stem = query.split("(")[0].strip() or query
+    return {
+        "url_contains": "wikipedia.org",
+        "title_contains": topic_stem,
+        "heading_contains": topic_stem,
+    }
 
 
 def _record_decision(
@@ -701,9 +773,15 @@ async def _scan_and_record_detections(
     session_id: str,
     managed: ManagedBrowserSession,
     mandate: Mandate,
-) -> list[PageElement]:
+) -> tuple[list[PageElement], str]:
     page = managed.page
-    elements = await scan_page_async(page)
+    if managed.site in _REAL_SITES:
+        snapshot = await dom_discovery.discover_page_async(page, goal=mandate.goal)
+        elements = snapshot.elements
+        discovered_context = snapshot.context_text
+    else:
+        elements = await scan_page_async(page)
+        discovered_context = ""
     if managed.active_scan_id:
         executor.clear_scan(managed.active_scan_id)
     executor.register_scan(elements)
@@ -799,7 +877,7 @@ async def _scan_and_record_detections(
                         extra_details={"page_url": page_url, "source": "safety_scan"},
                     )
 
-    return elements
+    return elements, discovered_context
 
 
 def _select_next_decision(
@@ -877,8 +955,8 @@ async def _run_pipeline_until_pause_or_done(
 
     for step in range(1, _MAX_PIPELINE_STEPS + 1):
         state_key = await _page_state_key(page)
-        elements = await _scan_and_record_detections(session_id, managed, mandate)
-        context_text = await _extract_context_text(page)
+        elements, discovered_context = await _scan_and_record_detections(session_id, managed, mandate)
+        context_text = discovered_context or await _extract_context_text(page)
         page_url = page.url or ""
 
         proposals = propose_with_llm(
@@ -886,6 +964,7 @@ async def _run_pipeline_until_pause_or_done(
             elements,
             page_url=page_url,
             context_text=context_text,
+            task_inputs=managed.task_inputs,
         )
         if managed.site == "flyclaim":
             existing_selectors = {p.selector for p in proposals}
@@ -952,7 +1031,13 @@ async def _run_pipeline_until_pause_or_done(
                 message="No further actionable steps remained before goal completion.",
                 snapshot={"url": page_url},
             )
-            vr = await verifier.verify_async(exec_stub, dummy_prop, page, site_hint=managed.site)
+            vr = await verifier.verify_async(
+                exec_stub,
+                dummy_prop,
+                page,
+                site_hint=managed.site,
+                expected_outcome=_real_site_expected_outcome(managed.site, managed.task_inputs),
+            )
             vr_dict = verifier.serialize_verification(vr)
             db.update_session(
                 session_id,
@@ -1043,7 +1128,10 @@ async def _run_pipeline_until_pause_or_done(
                 current_url=page.url or page_url,
             )
             return
-        await page.wait_for_timeout(120)
+        if managed.site in _REAL_SITES:
+            await dom_discovery.wait_for_dom_settle_async(page, timeout_ms=3000)
+        else:
+            await page.wait_for_timeout(120)
         screenshot = await recorder.capture_screenshot_async(
             session_id, f"step{step}_{next_decision.proposal.kind}", page
         )
@@ -1253,9 +1341,10 @@ class MandatePayload(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
-    site: Literal["streamly", "cookienest", "flyclaim"] = "streamly"
+    site: Literal["streamly", "cookienest", "flyclaim", "wikipedia"] = "streamly"
     mode: Literal["granular", "direct"] = "granular"
     mandate: Optional[MandatePayload] = None
+    task_inputs: Optional[dict[str, str]] = None
 
 
 _MANDATORY_FORBIDDEN_ACTIONS: frozenset[str] = _UNCONDITIONALLY_FORBIDDEN | frozenset({"purchase"})
@@ -1384,6 +1473,21 @@ def list_workflows() -> dict[str, Any]:
                 "default_mandate": db.serialize_mandate(flyclaim_enquiry_mandate()),
                 "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
             },
+            {
+                "site": "wikipedia",
+                "name": "Wikipedia Live Search & Navigation",
+                "is_real_site": True,
+                "start_url": _REAL_SITES["wikipedia"]["start_url"],
+                "default_inputs": _REAL_SITES["wikipedia"]["default_inputs"],
+                "description": (
+                    "Opens live Wikipedia (en.wikipedia.org), dynamically discovers the "
+                    "search form and controls, fills the query, pauses for explicit "
+                    "approval before submitting, and verifies the resulting article/search DOM."
+                ),
+                "modes": ["default"],
+                "default_mandate": db.serialize_mandate(wikipedia_research_mandate()),
+                "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
+            },
         ]
     }
 
@@ -1406,6 +1510,10 @@ def create_session(payload: CreateSessionRequest) -> dict[str, Any]:
         site=payload.site,
         workflow_mode=workflow_mode,
     )
+    if payload.task_inputs:
+        _session_task_inputs[session_id] = {
+            str(k): str(v) for k, v in payload.task_inputs.items() if v is not None
+        }
 
     recorder.record_event(
         {
@@ -1445,12 +1553,16 @@ async def run_session(
         )
 
     site = session["site"]
-    if site not in _ALLOWED_SITES:
+    if site not in _ALL_SUPPORTED_SITES:
         raise HTTPException(status_code=400, detail=f"Site '{site}' is not permitted.")
 
     async def _run_on_browser() -> None:
         try:
-            managed = await browser_manager.get_or_create(session_id, site)
+            managed = await browser_manager.get_or_create(
+                session_id,
+                site,
+                task_inputs=_session_task_inputs.get(session_id),
+            )
         except Exception as exc:
             err_text = _format_exception(exc)
             logger.exception("Browser launch failed for session %s (%s)", session_id, err_text)
@@ -1628,11 +1740,14 @@ async def approve_decision(
             )
 
             # Actual outcome verification — never trust execution success alone
+            if site in _REAL_SITES:
+                await dom_discovery.wait_for_dom_settle_async(managed.page, timeout_ms=3000)
             vr = await verifier.verify_async(
                 exec_result,
                 approved_decision.proposal,
                 managed.page,
                 site_hint=site,
+                expected_outcome=_real_site_expected_outcome(site, managed.task_inputs),
             )
             vr_dict = verifier.serialize_verification(vr)
             post_shot = await recorder.capture_screenshot_async(

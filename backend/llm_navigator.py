@@ -425,6 +425,7 @@ def propose_with_llm(
     elements: list[PageElement],
     page_url: str = "",
     context_text: str = "",
+    task_inputs: Optional[dict[str, str]] = None,
 ) -> list[ActionProposal]:
     """
     Produce ActionProposals using the LLM to supplement keyword matching.
@@ -470,6 +471,7 @@ def propose_with_llm(
         goal, elements,
         page_url=page_url,
         context_text=context_text,
+        task_inputs=task_inputs,
     )
 
     # Step 2 — check if LLM is configured
