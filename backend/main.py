@@ -75,6 +75,7 @@ _ALLOWED_SITES: dict[str, Path] = {
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\.png$")
 _MAX_PIPELINE_STEPS = 12
+_MAX_MOCK_STATE_BODY_BYTES = 1_048_576  # 1 MiB safety limit
 
 logger = logging.getLogger("veto.backend")
 
@@ -154,7 +155,18 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(200, {"site": parts[0], "state": state})
             return
         if len(parts) == 1 and parts[0] in _ALLOWED_SITES:
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_length = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_length)
+            except ValueError:
+                self._send_json(400, {"detail": "Invalid Content-Length header."})
+                return
+            if length < 0:
+                self._send_json(400, {"detail": "Invalid Content-Length header."})
+                return
+            if length > _MAX_MOCK_STATE_BODY_BYTES:
+                self._send_json(413, {"detail": "Request body too large."})
+                return
             body_raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 body = json.loads(body_raw.decode("utf-8"))
@@ -940,7 +952,33 @@ async def _run_pipeline_until_pause_or_done(
             event_type="decision",
             extra_details={"page_url": page_url, "step": step},
         )
-        exec_result = await executor.execute_async(next_decision, page)
+        try:
+            exec_result = await executor.execute_async(next_decision, page)
+        except executor.StaleElementError as exc:
+            logger.warning(
+                "Stale element halted session %s at step %d: %s",
+                session_id,
+                step,
+                exc,
+            )
+            _record_decision(
+                session_id,
+                AdvocateDecision(
+                    verdict=Verdict.BLOCK,
+                    rule="stale_element",
+                    reason=f"Execution halted safely because the page changed: {exc}",
+                    proposal=next_decision.proposal,
+                ),
+                event_type="decision",
+                extra_details={"page_url": page_url, "step": step, "source": "executor_guard"},
+            )
+            db.update_session(
+                session_id,
+                status="halted",
+                browser_status="idle",
+                current_url=page.url or page_url,
+            )
+            return
         await page.wait_for_timeout(120)
         screenshot = await recorder.capture_screenshot_async(
             session_id, f"step{step}_{next_decision.proposal.kind}", page
@@ -1266,10 +1304,9 @@ def list_workflows() -> dict[str, Any]:
                 "site": "flyclaim",
                 "name": "FlyClaim Compensation Enquiry",
                 "description": (
-                    "Fills the flight compensation enquiry form (flight number, airline, "
-                    "travel date, route, passenger details), blocks tracking acceptance, "
-                    "pauses for approval before final submission, and verifies the "
-                    "confirmation step and localStorage state."
+                    "Clean multi-step flight compensation enquiry mock site "
+                    "(flight details, review, and confirmation stored in localStorage) "
+                    "for testing form-field mandates and submission-approval gates."
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(flyclaim_enquiry_mandate()),
@@ -1417,10 +1454,6 @@ async def approve_decision(
             detail="Only REQUEST_APPROVAL decisions can be approved.",
         )
 
-    # Atomically claim the decision as approved
-    if not db.resolve_pending_decision(session_id, payload.decision_id, "approved"):
-        raise HTTPException(status_code=409, detail="Decision could not be claimed as approved.")
-
     # Never regenerate the proposal: reuse the exact stored ActionProposal
     approved_decision = AdvocateDecision(
         verdict=Verdict.ALLOW,
@@ -1432,32 +1465,34 @@ async def approve_decision(
         proposal=original_decision.proposal,
     )
 
-    recorder.record_event(
-        {
-            "session_id": session_id,
-            "event_type": "approval",
-            "action_kind": original_decision.proposal.kind,
-            "verdict": "APPROVED",
-            "details": {
-                "decision_id": payload.decision_id,
-                "original_rule": original_decision.rule,
-                "target": original_decision.proposal.target,
-                "selector": original_decision.proposal.selector,
-                "context": stored["context"],
-                "note": payload.reason or "",
-            },
-        }
-    )
-
     async def _approve_on_browser() -> None:
         managed = browser_manager.get(session_id)
         if managed is None:
-            db.update_decision_status(session_id, payload.decision_id, "failed")
-            db.update_session(session_id, status="error", browser_status="closed")
             raise HTTPException(
                 status_code=409,
                 detail="No active browser page exists for this session.",
             )
+
+        # Atomically claim the decision as approved only once a live page is confirmed
+        if not db.resolve_pending_decision(session_id, payload.decision_id, "approved"):
+            raise HTTPException(status_code=409, detail="Decision could not be claimed as approved.")
+
+        recorder.record_event(
+            {
+                "session_id": session_id,
+                "event_type": "approval",
+                "action_kind": original_decision.proposal.kind,
+                "verdict": "APPROVED",
+                "details": {
+                    "decision_id": payload.decision_id,
+                    "original_rule": original_decision.rule,
+                    "target": original_decision.proposal.target,
+                    "selector": original_decision.proposal.selector,
+                    "context": stored["context"],
+                    "note": payload.reason or "",
+                },
+            }
+        )
 
         session = db.get_session(session_id)
         site = session["site"] if session else managed.site
@@ -1465,6 +1500,35 @@ async def approve_decision(
         async with managed.lock:
             try:
                 exec_result = await executor.execute_async(approved_decision, managed.page)
+            except executor.StaleElementError as exc:
+                logger.warning(
+                    "Stale element halted approved action for session %s: %s",
+                    session_id,
+                    exc,
+                )
+                _record_decision(
+                    session_id,
+                    AdvocateDecision(
+                        verdict=Verdict.BLOCK,
+                        rule="stale_element",
+                        reason=f"Approved action halted safely because the page changed: {exc}",
+                        proposal=approved_decision.proposal,
+                    ),
+                    event_type="decision",
+                    extra_details={
+                        "decision_id": payload.decision_id,
+                        "page_url": managed.page.url or "",
+                        "source": "executor_guard",
+                    },
+                )
+                db.update_decision_status(session_id, payload.decision_id, "failed")
+                db.update_session(
+                    session_id,
+                    status="halted",
+                    browser_status="idle",
+                    current_url=managed.page.url or "",
+                )
+                return
             finally:
                 if managed.active_scan_id:
                     executor.clear_scan(managed.active_scan_id)

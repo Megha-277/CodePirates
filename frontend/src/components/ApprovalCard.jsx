@@ -1,7 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 
 export default function ApprovalCard({ pending, busy, onApprove, onDeny }) {
   const [denyReason, setDenyReason] = useState('');
+
+  useEffect(() => {
+    setDenyReason('');
+  }, [pending?.decision_id]);
 
   if (!pending) {
     return (

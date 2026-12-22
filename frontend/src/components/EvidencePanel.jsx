@@ -3,7 +3,21 @@ import { fetchScreenshotBlobUrl } from '../api';
 
 function formatStepLabel(shot, index, total) {
   const raw = shot?.step_label || shot?.step || shot?.stage || shot?.label;
-  if (raw) return String(raw);
+  if (raw) {
+    return String(raw)
+      .replace(/^step(\d+)_/i, 'Step $1 · ')
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  if (shot?.filename) {
+    const match = shot.filename.match(/^\d{8}T\d+Z_(.+)\.png$/i);
+    if (match) {
+      return match[1]
+        .replace(/^step(\d+)_/i, 'Step $1 · ')
+        .replace(/_/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+    }
+  }
   return `Capture ${index + 1} of ${total}`;
 }
 
@@ -267,7 +281,7 @@ export default function EvidencePanel({
   const detList = Array.isArray(detections) ? detections : [];
   const evList = Array.isArray(events) ? events : [];
   const shotList = Array.isArray(screenshots) ? screenshots : [];
-  const visibleShots = shotList.slice(-4);
+  const visibleShots = shotList;
   const checks = verification?.evidence?.checks || {};
   const checkEntries = Object.entries(checks);
   const observed = verification?.evidence?.observed || {};
@@ -352,7 +366,9 @@ export default function EvidencePanel({
         <div className="flex items-center justify-between gap-2">
           <span className="veto-label">What VETO Prevented &amp; Why</span>
           <span className="veto-tag border-slateborder text-mutedtext bg-graphite">
-            {detList.length} {detList.length === 1 ? 'pattern' : 'patterns'}
+            {detList.length > 0
+              ? `${detList.length} ${detList.length === 1 ? 'pattern' : 'patterns'}`
+              : `${blockedEvents.length} ${blockedEvents.length === 1 ? 'block' : 'blocks'}`}
           </span>
         </div>
 
@@ -360,7 +376,7 @@ export default function EvidencePanel({
           <div className="border border-dashed border-slateborder p-3.5 font-mono text-xs text-mutedtext">
             No dark patterns or blocked actions recorded yet.
           </div>
-        ) : (
+        ) : detList.length > 0 ? (
           <div className="flex flex-col gap-2 max-h-64 overflow-y-auto">
             {detList.map((d, idx) => (
               <div
@@ -387,6 +403,33 @@ export default function EvidencePanel({
                 <p className="text-[11px] text-neutraltext leading-relaxed">{d.explanation}</p>
               </div>
             ))}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2 max-h-64 overflow-y-auto">
+            {blockedEvents.map((ev, idx) => {
+              const d = ev.details || {};
+              return (
+                <div
+                  key={`${ev.seq || idx}-${ev.entry_hash || 'block'}`}
+                  className="border border-slateborder bg-obsidian p-3 flex flex-col gap-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-medium text-crimsonblock uppercase">
+                      {String(d.rule || ev.action_kind || 'blocked').replace(/_/g, ' ')}
+                    </span>
+                    <span className="veto-tag border-crimsonblock/55 text-crimsonblock bg-crimsonblock/10">
+                      Blocked
+                    </span>
+                  </div>
+                  <div className="font-mono text-[10px] text-warmwhite break-all">
+                    {d.target || d.selector || ev.action_kind}
+                  </div>
+                  {d.reason && (
+                    <p className="text-[11px] text-neutraltext leading-relaxed">{d.reason}</p>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

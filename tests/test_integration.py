@@ -493,3 +493,121 @@ class TestLiveChromiumWorkflows:
     def test_format_exception_handles_empty_message_exceptions(self):
         assert main._format_exception(NotImplementedError()) == "NotImplementedError"
         assert main._format_exception(RuntimeError("boom")) == "RuntimeError: boom"
+
+    def test_approve_without_live_browser_preserves_pending_decision(self, isolated_env):
+        created = main.create_session(main.CreateSessionRequest(site="streamly"))
+        sid = created["session_id"]
+        prop = ActionProposal(
+            kind="submit_cancellation",
+            target="Confirm cancellation",
+            selector="#confirm-cancellation-btn",
+            reason="Final confirmation",
+            risk=RiskLevel.HIGH,
+        )
+        decision = check(prop, streamly_cancellation_mandate())
+        decision_id = db.save_pending_decision(sid, decision, context={"site": "streamly"})
+
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(
+                main.approve_decision(
+                    main.ApprovalDecisionRequest(decision_id=decision_id),
+                    session_id=sid,
+                )
+            )
+        assert exc_info.value.status_code == 409
+        stored = db.get_pending_decision(sid, decision_id, include_resolved=True)
+        assert stored is not None
+        assert stored["status"] == "pending"
+
+    def test_stale_element_halts_pipeline_cleanly(self, isolated_env, monkeypatch):
+        async def _run():
+            created = main.create_session(main.CreateSessionRequest(site="streamly"))
+            sid = created["session_id"]
+            try:
+                async def _raise_stale(_decision, _page):
+                    raise executor.StaleElementError("DOM mutated before click")
+
+                monkeypatch.setattr(executor, "execute_async", _raise_stale)
+                result = await main.run_session(session_id=sid)
+                assert result["session"]["status"] == "halted"
+                assert result["chain_integrity"]["valid"] is True
+                assert any(
+                    ev["verdict"] == "BLOCK" and ev["details"].get("rule") == "stale_element"
+                    for ev in result["events"]
+                )
+            finally:
+                await main.browser_manager.shutdown()
+                main.mock_server.stop()
+
+        asyncio.run(_run())
+
+    def test_concurrent_record_event_keeps_hash_chain_valid(self, isolated_env):
+        import concurrent.futures
+
+        created = main.create_session(main.CreateSessionRequest(site="streamly"))
+        sid = created["session_id"]
+
+        def _append(i: int) -> str:
+            return recorder.record_event({
+                "session_id": sid,
+                "event_type": "pipeline",
+                "action_kind": "concurrent_test",
+                "verdict": "INFO",
+                "details": {"idx": i},
+            })
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(_append, range(24)))
+
+        chain = recorder.verify_chain(sid)
+        assert chain["valid"] is True
+        assert chain["count"] == 25  # 1 created + 24 concurrent
+
+    def test_mock_state_handler_rejects_invalid_and_oversized_content_length(self, isolated_env):
+        import urllib.error
+        import urllib.request
+
+        base = main.mock_server.ensure_started()
+        try:
+            for bad_len, expected_code in (("not-a-number", 400), (str(main._MAX_MOCK_STATE_BODY_BYTES + 1), 413)):
+                req = urllib.request.Request(
+                    f"{base}/mock-state/streamly",
+                    data=b"{}",
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Content-Length": bad_len},
+                )
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(req)
+                assert exc_info.value.code == expected_code
+        finally:
+            main.mock_server.stop()
+
+    def test_execute_async_legacy_proposal_checks_visibility(self):
+        class _FakeLocator:
+            async def count(self):
+                return 1
+
+            async def is_visible(self):
+                return False
+
+            async def is_enabled(self):
+                return True
+
+        class _FakePage:
+            def locator(self, _sel):
+                return _FakeLocator()
+
+        allow_dec = AdvocateDecision(
+            verdict=Verdict.ALLOW,
+            rule="mandate_allowed",
+            reason="Allowed",
+            proposal=ActionProposal(
+                kind="click",
+                target="Hidden button",
+                selector="#hidden-btn",
+                reason="Test",
+                risk=RiskLevel.LOW,
+            ),
+        )
+        with pytest.raises(executor.StaleElementError):
+            asyncio.run(executor.execute_async(allow_dec, _FakePage()))

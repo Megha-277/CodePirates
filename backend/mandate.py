@@ -91,17 +91,18 @@ def create_mandate(data: dict[str, Any]) -> Mandate:
     >>> m.goal
     'Cancel Streamly subscription'
     """
-    goal = data.get("goal", "").strip()
+    raw_goal = data.get("goal", "")
+    goal = raw_goal.strip() if isinstance(raw_goal, str) else ""
     if not goal:
         raise ValueError("Mandate requires a non-empty 'goal'.")
 
     return Mandate(
         goal=goal,
-        allowed_actions=frozenset(data.get("allowed_actions", [])),
-        forbidden_actions=frozenset(data.get("forbidden_actions", [])),
-        approval_required_actions=frozenset(data.get("approval_required_actions", [])),
+        allowed_actions=frozenset(data.get("allowed_actions") or []),
+        forbidden_actions=frozenset(data.get("forbidden_actions") or []),
+        approval_required_actions=frozenset(data.get("approval_required_actions") or []),
         data_sharing_restrictions=MappingProxyType(
-            dict(data.get("data_sharing_restrictions", {}))
+            dict(data.get("data_sharing_restrictions") or {})
         ),
     )
 

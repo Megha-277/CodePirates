@@ -1,7 +1,8 @@
 """
 executor.py — VETO Member 2
 
-Performs approved browser actions through Playwright (sync API).
+Performs approved browser actions through Playwright (both sync `execute()`
+and async `execute_async()` APIs).
 
 Pipeline position
 -----------------
@@ -38,9 +39,8 @@ retry automatically, surface it to the user.
 
 Chromium launch (not in this file)
 ------------------------------------
-Member 3 owns browser/page lifecycle. The only requirement from this file:
-launch Chromium with headless=True and args=["--no-sandbox",
-"--disable-setuid-sandbox"] so it runs correctly inside a container.
+Member 3 owns browser/page lifecycle in `main.py` (auto-detecting bundled
+Chromium or installed Chrome/Edge channels and honoring `VETO_HEADLESS`).
 """
 
 from __future__ import annotations
@@ -236,10 +236,10 @@ def _validate_candidate(proposal, page) -> None:
             f"Element {sel!r} is disabled."
         )
 
-    registered_text = registered.text.strip().lower()
+    registered_text = " ".join(registered.text.split()).lower()
     if registered_text:
         try:
-            live_text = (locator.inner_text() or "").strip().lower()
+            live_text = " ".join((locator.inner_text() or "").split()).lower()
         except Exception:
             live_text = ""
         if live_text and live_text != registered_text:
@@ -584,6 +584,26 @@ async def _validate_candidate_async(proposal, page) -> None:
         )
 
 
+async def _validate_live_only_async(sel: str, page) -> None:
+    """
+    Async equivalent of _validate_live_only() for legacy proposals without
+    scanner-generated IDs. Checks selector uniqueness, visibility, and enabled
+    state. Raises StaleElementError on any failure.
+    """
+    if not sel or not sel.strip():
+        raise StaleElementError(f"Selector {sel!r} is empty or blank.")
+    locator = page.locator(sel)
+    count = await locator.count()
+    if count == 0:
+        raise StaleElementError(f"Selector {sel!r} matched 0 elements.")
+    if count > 1:
+        raise StaleElementError(f"Selector {sel!r} matched {count} elements.")
+    if not await locator.is_visible():
+        raise StaleElementError(f"Element {sel!r} is not visible.")
+    if not await locator.is_enabled():
+        raise StaleElementError(f"Element {sel!r} is disabled.")
+
+
 async def _capture_snapshot_async(
     page,
     proposal,
@@ -671,31 +691,11 @@ async def execute_async(decision: AdvocateDecision, page=None) -> ExecutionResul
     # Candidate re-validation for scanner-originated proposals (hard stop on mismatch)
     if proposal.candidate_id and proposal.scan_id:
         await _validate_candidate_async(proposal, page)
+    else:
+        await _validate_live_only_async(sel, page)
 
     try:
         locator = page.locator(sel)
-
-        # For legacy proposals without scanner IDs, verify presence and uniqueness
-        if not (proposal.candidate_id and proposal.scan_id):
-            match_count = await locator.count()
-            if match_count == 0:
-                return ExecutionResult(
-                    success=False,
-                    message=(
-                        f"Element not found for '{kind}' on '{target}' "
-                        f"(selector: '{sel}')."
-                    ),
-                    snapshot=await _capture_snapshot_async(page, proposal),
-                )
-            if match_count > 1:
-                return ExecutionResult(
-                    success=False,
-                    message=(
-                        f"Ambiguous selector '{sel}' matched {match_count} elements "
-                        f"for '{kind}' on '{target}'. Refusing to act."
-                    ),
-                    snapshot=await _capture_snapshot_async(page, proposal),
-                )
 
         if kind in ("click", "navigate", "submit_form", "submit_cancellation"):
             # navigate: click the link — never invent a destination URL.

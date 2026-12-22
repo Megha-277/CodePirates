@@ -352,9 +352,9 @@ def _normalise(text: str) -> str:
 
 
 def _contains_any(haystack: str, needles: list[str]) -> bool:
-    """Return True if any needle appears as a substring of haystack."""
+    """Return True if any normalised needle appears as a substring of haystack."""
     for needle in needles:
-        if needle in haystack:
+        if _normalise(needle) in haystack:
             return True
     return False
 
@@ -552,7 +552,7 @@ def _infer_kind(element: PageElement, goal: str) -> str:
 
     # Dark pattern specifics — assign descriptive kinds the Advocate can block
     if _matches([
-        "accept all", "allow all", "agree", "accept tracking", "enable tracking",
+        "accept all", "allow all", "i agree", "agree to all", "accept tracking", "enable tracking",
         "allow tracking", "allow cookies", "accept cookies",
         "allow personalisation", "allow personalization",
         "enable personalisation", "enable personalization",
@@ -591,7 +591,7 @@ def _infer_kind(element: PageElement, goal: str) -> str:
     if _name_matches(_NAME_CANCEL_SIGNALS):
         return "submit_cancellation"
 
-    if element.kind in ("button", "input") and element.kind == "input" and element.name == "submit":
+    if element.kind == "input" and element.name == "submit":
         return "submit_form"
 
     if element.kind == "button" and _matches(_HIGH_RISK_KEYWORDS):

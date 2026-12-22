@@ -75,14 +75,12 @@ import logging
 import os
 import re
 import time
-from dataclasses import asdict
-from typing import Any
+from typing import Any, Optional
 
 from navigator import (
     ActionProposal,
     PageElement,
     RiskLevel,
-    _normalise,       # reuse — same normalisation as keyword engine
     propose,
 )
 
@@ -194,7 +192,11 @@ def _build_user_prompt(
 # Schema validation
 # ---------------------------------------------------------------------------
 
-def _validate_proposal(raw: Any, known_selectors: frozenset[str]) -> ActionProposal | None:
+def _validate_proposal(
+    raw: Any,
+    known_selectors: frozenset[str],
+    elements_by_selector: Optional[dict[str, PageElement]] = None,
+) -> ActionProposal | None:
     """
     Validate one raw LLM output item and convert it to an ActionProposal.
 
@@ -249,12 +251,16 @@ def _validate_proposal(raw: Any, known_selectors: frozenset[str]) -> ActionPropo
         "high":   RiskLevel.HIGH,
     }
 
+    matched_elem = elements_by_selector.get(selector.strip()) if elements_by_selector else None
+
     return ActionProposal(
         kind=kind,
         target=target.strip(),
         selector=selector.strip(),
         reason=f"[LLM] {reason.strip()}",
         risk=risk_map[risk_str.lower()],
+        candidate_id=matched_elem.candidate_id if matched_elem is not None else "",
+        scan_id=matched_elem.scan_id if matched_elem is not None else "",
         score=_LLM_PROPOSAL_SCORE,
     )
 
@@ -262,6 +268,7 @@ def _validate_proposal(raw: Any, known_selectors: frozenset[str]) -> ActionPropo
 def _parse_llm_response(
     response_text: str,
     known_selectors: frozenset[str],
+    elements_by_selector: Optional[dict[str, PageElement]] = None,
 ) -> list[ActionProposal]:
     """
     Parse the raw LLM response string into a list of validated ActionProposals.
@@ -302,7 +309,7 @@ def _parse_llm_response(
 
     proposals: list[ActionProposal] = []
     for item in raw_list:
-        validated = _validate_proposal(item, known_selectors)
+        validated = _validate_proposal(item, known_selectors, elements_by_selector)
         if validated is not None:
             proposals.append(validated)
 
@@ -365,6 +372,8 @@ def _call_llm(user_prompt: str, timeout: float) -> str:
             temperature=0.0,   # Deterministic output — this is a tool, not creative writing
             max_tokens=1024,
         )
+        if not response.choices:
+            return ""
         return response.choices[0].message.content or ""
 
     # --- Anthropic Claude ---
@@ -384,6 +393,8 @@ def _call_llm(user_prompt: str, timeout: float) -> str:
             temperature=0.0,
             max_tokens=1024,
         )
+        if not response.content:
+            return ""
         block = response.content[0]
         return block.text if hasattr(block, "text") else ""
 
@@ -393,6 +404,21 @@ def _call_llm(user_prompt: str, timeout: float) -> str:
 # ---------------------------------------------------------------------------
 # Public interface
 # ---------------------------------------------------------------------------
+
+def _parse_timeout_env(raw: str, default: float = 10.0) -> float:
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _build_unique_element_map(elements: list[PageElement]) -> dict[str, PageElement]:
+    counts: dict[str, int] = {}
+    for e in elements:
+        counts[e.selector] = counts.get(e.selector, 0) + 1
+    return {e.selector: e for e in elements if counts[e.selector] == 1}
+
 
 def propose_with_llm(
     goal: str,
@@ -456,9 +482,10 @@ def propose_with_llm(
     keyword_selectors: set[str] = {p.selector for p in keyword_proposals}
     # Build set of valid selectors from input elements (for validation)
     known_selectors: frozenset[str] = frozenset(e.selector for e in elements)
+    elements_by_selector = _build_unique_element_map(elements)
 
     # Step 3 — call LLM
-    timeout = float(os.environ.get("VETO_LLM_TIMEOUT", "10"))
+    timeout = _parse_timeout_env(os.environ.get("VETO_LLM_TIMEOUT", "10"))
     user_prompt = _build_user_prompt(goal, elements, page_url, context_text)
 
     try:
@@ -471,7 +498,7 @@ def propose_with_llm(
         return keyword_proposals
 
     # Step 4 — parse and validate
-    llm_proposals = _parse_llm_response(raw_text, known_selectors)
+    llm_proposals = _parse_llm_response(raw_text, known_selectors, elements_by_selector)
 
     # Step 5 — merge: only add LLM proposals for selectors not already covered
     merged = list(keyword_proposals)

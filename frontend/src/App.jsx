@@ -185,16 +185,16 @@ export default function App() {
       const mandateToSend = draftMandate || wf?.default_mandate || undefined;
       const created = await createSession({
         site: selectedSite,
-        mode: selectedSite === 'cookienest' ? selectedMode : 'granular',
+        mode: selectedSite === 'cookienest' ? selectedMode : undefined,
         mandate: mandateToSend,
       });
       setSessionId(created.session_id);
       setSessionToken(created.session_token);
       setSessionData(created);
-      setActiveView('session');
 
       const progressed = await runSession(created.session_id, created.session_token);
       setSessionData(progressed);
+      setActiveView('session');
       refreshAllMockStates([selectedSite]);
     } catch (err) {
       setError(err.message);

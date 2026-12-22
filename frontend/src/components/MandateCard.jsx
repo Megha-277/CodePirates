@@ -97,8 +97,9 @@ export default function MandateCard({
   onStartSession,
   onResetSession,
 }) {
-  const activeWorkflow = workflows.find((w) => w.site === selectedSite) || workflows[0] || null;
   const isLockedView = Boolean(showSessionView && sessionData?.session);
+  const effectiveSite = isLockedView ? sessionData.session.site : selectedSite;
+  const activeWorkflow = workflows.find((w) => w.site === effectiveSite) || workflows[0] || null;
   const activeMandate = isLockedView
     ? sessionData.session.mandate
     : draftMandate || activeWorkflow?.default_mandate || null;

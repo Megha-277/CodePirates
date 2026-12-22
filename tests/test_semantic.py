@@ -989,3 +989,34 @@ class TestRegressionSmoke:
         for a, b in zip(llm_result, keyword_result):
             assert a.selector == b.selector
             assert a.kind     == b.kind
+
+    def test_llm_proposal_preserves_candidate_and_scan_ids(self):
+        """LLM-originated proposals must preserve scanner IDs for Executor validation."""
+        target_elem = PageElement(
+            selector="#end-btn",
+            kind="button",
+            text="End membership now",
+            candidate_id="cand-123",
+            scan_id="scan-456",
+        )
+        fake_json = json.dumps([{
+            "kind": "click",
+            "selector": "#end-btn",
+            "target": "End membership now",
+            "reason": "Starts cancellation.",
+            "risk": "low",
+        }])
+        with patch.dict(os.environ, {"VETO_LLM_PROVIDER": "openai"}, clear=False):
+            with patch("llm_navigator._call_llm", return_value=fake_json):
+                proposals = propose_with_llm(CANCEL_GOAL, [target_elem])
+        matched = [p for p in proposals if p.selector == "#end-btn"]
+        assert len(matched) == 1
+        assert matched[0].candidate_id == "cand-123"
+        assert matched[0].scan_id == "scan-456"
+
+    def test_llm_invalid_timeout_env_falls_back_gracefully(self):
+        from llm_navigator import _parse_timeout_env
+        assert _parse_timeout_env("bad") == 10.0
+        assert _parse_timeout_env("") == 10.0
+        assert _parse_timeout_env("-5") == 10.0
+        assert _parse_timeout_env("2.5") == 2.5

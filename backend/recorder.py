@@ -116,7 +116,6 @@ def record_event(event: dict[str, Any], *, db_path: Optional[Path] = None) -> st
     # Round-trip through JSON so the hashed structure matches what SQLite returns
     normalized_details = json.loads(json.dumps(details, sort_keys=True, default=str))
 
-    prev_hash = db.get_last_event_hash(session_id, db_path=db_path) or GENESIS_HASH
     payload = _build_hash_payload(
         timestamp=timestamp,
         session_id=session_id,
@@ -125,9 +124,8 @@ def record_event(event: dict[str, Any], *, db_path: Optional[Path] = None) -> st
         verdict=verdict,
         details=normalized_details,
     )
-    entry_hash = compute_entry_hash(prev_hash, payload)
 
-    db.save_event(
+    return db.append_chained_event(
         session_id,
         {
             "timestamp": timestamp,
@@ -136,12 +134,11 @@ def record_event(event: dict[str, Any], *, db_path: Optional[Path] = None) -> st
             "action_kind": action_kind,
             "verdict": verdict,
             "details": normalized_details,
-            "prev_hash": prev_hash,
-            "entry_hash": entry_hash,
         },
+        genesis_hash=GENESIS_HASH,
+        hash_fn=lambda prev_hash: compute_entry_hash(prev_hash, payload),
         db_path=db_path,
     )
-    return entry_hash
 
 
 def verify_chain(session_id: str, *, db_path: Optional[Path] = None) -> dict[str, Any]:
@@ -238,6 +235,7 @@ async def capture_screenshot_async(
     digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
     return {
         "filename": filename,
+        "label": label,
         "path": f"evidence/{safe_sid}/{filename}",
         "sha256": digest,
     }

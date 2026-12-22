@@ -250,6 +250,14 @@ def _normalise_text(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+_NORMALISED_TARGET_PHRASES: tuple[str, ...] = tuple(
+    _normalise_text(p) for p in _TARGET_DARK_PATTERN_PHRASES
+)
+_NORMALISED_REASON_PHRASES: tuple[str, ...] = tuple(
+    _normalise_text(p) for p in _REASON_DARK_PATTERN_PHRASES
+)
+
+
 def _proposal_contains_dark_pattern(proposal: ActionProposal) -> bool:
     """
     Secondary dark-pattern check applied after the unconditional-block rule.
@@ -276,10 +284,10 @@ def _proposal_contains_dark_pattern(proposal: ActionProposal) -> bool:
     norm_target = _normalise_text(proposal.target)
     norm_reason = _normalise_text(proposal.reason)
 
-    if any(phrase in norm_target for phrase in _TARGET_DARK_PATTERN_PHRASES):
+    if any(phrase in norm_target for phrase in _NORMALISED_TARGET_PHRASES):
         return True
 
-    if any(phrase in norm_reason for phrase in _REASON_DARK_PATTERN_PHRASES):
+    if any(phrase in norm_reason for phrase in _NORMALISED_REASON_PHRASES):
         return True
 
     return False
