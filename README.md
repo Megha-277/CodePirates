@@ -35,7 +35,7 @@ cd ..
 cp .env.example .env            # Windows: copy .env.example .env
 ```
 
-If Playwright's bundled Chromium fails to launch on Windows, VETO automatically falls back to installed Chrome or Edge (override via `VETO_BROWSER_CHANNEL=chrome` or `msedge`).
+VETO opens a visible installed Chrome window by default, then falls back to Playwright's bundled Chromium or Edge if Chrome is unavailable. Set `VETO_HEADLESS=true` to run without a visible window, or set `VETO_BROWSER_CHANNEL=msedge` to prefer Edge. Playwright launches a separate automation window and does not attach to an already open personal Chrome session.
 
 ## Run
 

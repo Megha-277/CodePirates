@@ -146,7 +146,7 @@ def _get_rate_limit_per_minute() -> int:
 
 
 def _is_headless() -> bool:
-    return os.environ.get("VETO_HEADLESS", "true").strip().lower() not in ("0", "false", "no")
+    return os.environ.get("VETO_HEADLESS", "false").strip().lower() not in ("0", "false", "no")
 
 
 def _get_browser_channel() -> str:
@@ -575,7 +575,7 @@ class BrowserSessionManager:
                 headless = _is_headless()
                 explicit_channel = _get_browser_channel()
                 candidates: list[Optional[str]] = (
-                    [explicit_channel] if explicit_channel else [None, "chrome", "msedge"]
+                    [explicit_channel] if explicit_channel else ["chrome", None, "msedge"]
                 )
                 last_exc: Optional[Exception] = None
                 for channel in candidates:
