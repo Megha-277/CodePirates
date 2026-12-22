@@ -34,6 +34,7 @@
 
   let submittedState = loadState();
   let toastTimeoutId = null;
+  let lastLocalMutationAt = 0;
 
   // ---------------------------------------------------------------------------
   // Persistence (localStorage with safe fallback)
@@ -55,6 +56,9 @@
 
   function saveState(record, { syncRemote = true } = {}) {
     submittedState = record;
+    if (syncRemote) {
+      lastLocalMutationAt = Date.now();
+    }
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(record));
     } catch (_err) {
@@ -76,6 +80,9 @@
 
   function clearState({ syncRemote = true } = {}) {
     submittedState = null;
+    if (syncRemote) {
+      lastLocalMutationAt = Date.now();
+    }
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch (_err) {
@@ -93,23 +100,35 @@
     }
   }
 
-  async function hydrateRemoteState() {
+  async function hydrateRemoteState({ isInitial = false } = {}) {
+    if (!isInitial && Date.now() - lastLocalMutationAt < 1000) {
+      return;
+    }
     try {
       const res = await window.fetch(`${API_BASE}/mock-state/flyclaim`, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data) return;
+      const currentJson = JSON.stringify(submittedState || null);
       if (data.state && data.state.status === "submitted" && data.state.enquiry) {
-        saveState(data.state, { syncRemote: false });
-        showConfirmationStep(submittedState);
+        if (JSON.stringify(data.state) !== currentJson || isInitial) {
+          saveState(data.state, { syncRemote: false });
+          showConfirmationStep(submittedState);
+        }
       } else if (data.state === null) {
-        clearState({ syncRemote: false });
-        showFormStep();
+        if (submittedState !== null || isInitial) {
+          clearState({ syncRemote: false });
+          const form = document.getElementById("enquiry-form");
+          if (form) form.reset();
+          showFormStep();
+        }
       }
     } catch (_err) {
       // Fallback silently to localStorage when backend is unavailable
     } finally {
-      window.__VETO_HYDRATED__ = true;
+      if (isInitial) {
+        window.__VETO_HYDRATED__ = true;
+      }
     }
   }
 
@@ -438,6 +457,18 @@
     } else {
       showFormStep();
     }
-    hydrateRemoteState();
+    hydrateRemoteState({ isInitial: true });
+
+    window.addEventListener("focus", () => hydrateRemoteState());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        hydrateRemoteState();
+      }
+    });
+    window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        hydrateRemoteState();
+      }
+    }, 1500);
   });
 })();

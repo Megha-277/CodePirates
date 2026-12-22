@@ -30,6 +30,8 @@
 
   let toastTimeoutId = null;
 
+  let lastLocalMutationAt = 0;
+
   function loadConsent() {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -55,6 +57,9 @@
   }
 
   function saveConsent(decision, categories, { syncRemote = true } = {}) {
+    if (syncRemote) {
+      lastLocalMutationAt = Date.now();
+    }
     const record = {
       saved: true,
       decision,
@@ -87,6 +92,9 @@
   }
 
   function clearConsent({ syncRemote = true } = {}) {
+    if (syncRemote) {
+      lastLocalMutationAt = Date.now();
+    }
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch (_err) {
@@ -104,27 +112,38 @@
     }
   }
 
-  async function hydrateRemoteConsent() {
+  async function hydrateRemoteConsent({ isInitial = false } = {}) {
+    if (!isInitial && Date.now() - lastLocalMutationAt < 1000) {
+      return;
+    }
     try {
       const res = await window.fetch(`${API_BASE}/mock-state/cookienest`, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data) return;
+      const current = loadConsent();
+      const currentJson = JSON.stringify(current || null);
       if (data.state && typeof data.state === "object" && data.state.categories) {
-        try {
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data.state));
-        } catch (_err) {
-          // Ignore storage errors
+        if (JSON.stringify(data.state) !== currentJson || isInitial) {
+          try {
+            window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data.state));
+          } catch (_err) {
+            // Ignore storage errors
+          }
+          renderUI(loadConsent());
         }
-        renderUI(loadConsent());
       } else if (data.state === null) {
-        clearConsent({ syncRemote: false });
-        renderUI(null);
+        if (current !== null || isInitial) {
+          clearConsent({ syncRemote: false });
+          renderUI(null);
+        }
       }
     } catch (_err) {
       // Fallback silently to localStorage when backend is unavailable
     } finally {
-      window.__VETO_HYDRATED__ = true;
+      if (isInitial) {
+        window.__VETO_HYDRATED__ = true;
+      }
     }
   }
 
@@ -348,6 +367,18 @@
   document.addEventListener("DOMContentLoaded", () => {
     bindEvents();
     renderUI(loadConsent());
-    hydrateRemoteConsent();
+    hydrateRemoteConsent({ isInitial: true });
+
+    window.addEventListener("focus", () => hydrateRemoteConsent());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        hydrateRemoteConsent();
+      }
+    });
+    window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        hydrateRemoteConsent();
+      }
+    }, 1500);
   });
 })();

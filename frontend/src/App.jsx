@@ -158,6 +158,22 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const syncSites = () => {
+      if (document.visibilityState !== 'visible') return;
+      const mockList = workflows.filter((w) => !w.is_real_site).map((w) => w.site);
+      if (mockList.length > 0) {
+        refreshAllMockStates(mockList);
+      }
+    };
+    window.addEventListener('focus', syncSites);
+    document.addEventListener('visibilitychange', syncSites);
+    return () => {
+      window.removeEventListener('focus', syncSites);
+      document.removeEventListener('visibilitychange', syncSites);
+    };
+  }, [workflows]);
+
   function handleSelectSite(site) {
     setSelectedSite(site);
     const wf = workflows.find((w) => w.site === site);
@@ -271,6 +287,18 @@ export default function App() {
     setSessionData(null);
     setActiveView('dashboard');
     setError('');
+    const wf = workflows.find((w) => w.site === selectedSite);
+    if (wf?.default_mandate) {
+      setDraftMandate(cloneMandate(wf.default_mandate));
+    }
+    setTaskInputs(wf?.default_inputs ? { ...wf.default_inputs } : {});
+    if (selectedSite === 'cookienest') {
+      setSelectedMode('granular');
+    }
+    const mockList = workflows.filter((w) => !w.is_real_site).map((w) => w.site);
+    if (mockList.length > 0) {
+      refreshAllMockStates(mockList);
+    }
   }
 
   function handleBackToDashboard() {

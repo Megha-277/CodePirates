@@ -51,6 +51,7 @@
   let countdownSeconds = COUNTDOWN_START_SECONDS;
   let countdownIntervalId = null;
   let toastTimeoutId = null;
+  let lastLocalMutationAt = 0;
 
   // ---------------------------------------------------------------------------
   // Persistence (localStorage with safe fallback)
@@ -76,6 +77,9 @@
 
   function saveState(nextState, { syncRemote = true } = {}) {
     state = nextState;
+    if (syncRemote) {
+      lastLocalMutationAt = Date.now();
+    }
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (_err) {
@@ -95,31 +99,44 @@
     }
   }
 
-  async function hydrateRemoteState() {
+  async function hydrateRemoteState({ isInitial = false } = {}) {
+    if (!isInitial && Date.now() - lastLocalMutationAt < 1000) {
+      return;
+    }
     try {
       const res = await window.fetch(`${API_BASE}/mock-state/streamly`, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data || !data.state) return;
       const remote = data.state;
-      if (remote.status === "Cancelled") {
-        saveState(
-          {
-            status: "Cancelled",
-            cancelledAt: remote.cancelledAt || null,
-            confirmationId: remote.confirmationId || null,
-          },
-          { syncRemote: false }
-        );
-      } else {
-        saveState({ ...DEFAULT_STATE }, { syncRemote: false });
+      const nextState =
+        remote.status === "Cancelled"
+          ? {
+              status: "Cancelled",
+              cancelledAt: remote.cancelledAt || null,
+              confirmationId: remote.confirmationId || null,
+            }
+          : { ...DEFAULT_STATE };
+
+      const changed =
+        nextState.status !== state.status ||
+        nextState.confirmationId !== state.confirmationId;
+
+      if (changed || isInitial) {
+        saveState(nextState, { syncRemote: false });
+        renderSubscriptionState();
+        if (isInitial) {
+          showView(parseHashView(), false);
+        } else if (nextState.status === "Cancelled" && currentView === "cancel") {
+          showView("confirm", false);
+        }
       }
-      renderSubscriptionState();
-      showView(parseHashView(), false);
     } catch (_err) {
       // Fallback silently to localStorage when backend is unavailable
     } finally {
-      window.__VETO_HYDRATED__ = true;
+      if (isInitial) {
+        window.__VETO_HYDRATED__ = true;
+      }
     }
   }
 
@@ -441,6 +458,7 @@
     const resetDemoBtn = document.getElementById("reset-demo-btn");
     if (resetDemoBtn) {
       resetDemoBtn.addEventListener("click", () => {
+        lastLocalMutationAt = Date.now();
         saveState({ ...DEFAULT_STATE }, { syncRemote: false });
         try {
           window.fetch(`${API_BASE}/mock-state/streamly/reset`, {
@@ -469,6 +487,18 @@
     bindEvents();
     renderSubscriptionState();
     showView(parseHashView(), false);
-    hydrateRemoteState();
+    hydrateRemoteState({ isInitial: true });
+
+    window.addEventListener("focus", () => hydrateRemoteState());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        hydrateRemoteState();
+      }
+    });
+    window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        hydrateRemoteState();
+      }
+    }, 1500);
   });
 })();

@@ -726,6 +726,29 @@ def _default_mandate_for_site(site: str) -> Mandate:
     raise ValueError(f"Unsupported site '{site}'.")
 
 
+_MOCK_STORAGE_KEYS: dict[str, str] = {
+    "streamly": "streamly_subscription_state",
+    "cookienest": "cookienest_cookie_consent",
+    "flyclaim": "flyclaim_enquiry_state",
+}
+
+
+async def _sync_verified_mock_state(site: str, page: Page) -> None:
+    """Persist the live mock-site localStorage state synchronously after verification."""
+    storage_key = _MOCK_STORAGE_KEYS.get(site)
+    if not storage_key or page is None:
+        return
+    try:
+        raw = await page.evaluate(
+            "(k) => window.localStorage.getItem(k)",
+            storage_key,
+        )
+        if raw:
+            db.set_mock_site_state(site, json.loads(raw))
+    except Exception:
+        logger.debug("Could not sync mock state from page for %s", site, exc_info=True)
+
+
 def _real_site_expected_outcome(
     site: str,
     task_inputs: Optional[dict[str, str]] = None,
@@ -1164,6 +1187,8 @@ async def _run_pipeline_until_pause_or_done(
                 exec_result, next_decision.proposal, page, site_hint=managed.site
             )
             vr_dict = verifier.serialize_verification(vr)
+            if vr.success and managed.site in _MOCK_STORAGE_KEYS:
+                await _sync_verified_mock_state(managed.site, page)
             recorder.record_event(
                 {
                     "session_id": session_id,
@@ -1750,6 +1775,8 @@ async def approve_decision(
                 expected_outcome=_real_site_expected_outcome(site, managed.task_inputs),
             )
             vr_dict = verifier.serialize_verification(vr)
+            if vr.success and site in _MOCK_STORAGE_KEYS:
+                await _sync_verified_mock_state(site, managed.page)
             post_shot = await recorder.capture_screenshot_async(
                 session_id, "verification_state", managed.page
             )
