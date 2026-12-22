@@ -92,7 +92,7 @@ def _format_exception(exc: BaseException) -> str:
 def _get_cors_origins() -> list[str]:
     raw = os.environ.get(
         "VETO_CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
+        "https://codepirates-frontend.onrender.com,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
     )
     origins = [origin.strip() for origin in raw.split(",") if origin.strip() and origin.strip() != "*"]
     return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
@@ -231,6 +231,19 @@ class MockSiteServer:
         return (
             requested.scheme == configured.scheme
             and requested.netloc == configured.netloc
+        )
+
+    @staticmethod
+    def is_veto_api_url(url: str) -> bool:
+        target = os.environ.get("VETO_API_BASE_URL", "").strip()
+        if not target or not url:
+            return False
+        configured = urlparse(target)
+        requested = urlparse(url)
+        return (
+            requested.scheme == configured.scheme
+            and requested.netloc == configured.netloc
+            and requested.path.startswith("/mock-state/")
         )
 
     def stop(self) -> None:
@@ -599,7 +612,13 @@ class BrowserSessionManager:
         async def _route_guard(route: Any) -> None:
             req_url = route.request.url
             deployed_streamly = mock_server.is_deployed_streamly_url(req_url)
-            if mock_server.is_allowed_url(req_url) or deployed_streamly or req_url.startswith("data:"):
+            deployed_api = mock_server.is_veto_api_url(req_url)
+            if (
+                mock_server.is_allowed_url(req_url)
+                or deployed_streamly
+                or deployed_api
+                or req_url.startswith("data:")
+            ):
                 # The deployed static frontend has no /mock-state API. Bridge its
                 # same-origin calls to this backend's durable mock-state store.
                 if (

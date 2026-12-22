@@ -2,6 +2,8 @@
   "use strict";
 
   const STORAGE_KEY = "streamly_subscription_state";
+  const API_BASE = String(window.VETO_API_BASE_URL || "").replace(/\/$/, "");
+  const STATE_URL = `${API_BASE}/mock-state/streamly`;
   const COUNTDOWN_START_SECONDS = 4 * 60 + 59; // Fake 04:59 urgency timer
 
   const DEFAULT_STATE = {
@@ -64,23 +66,24 @@
     } catch (_err) {
       // Ignore storage errors (e.g. restricted browsing mode)
     }
-    if (syncRemote) {
-      try {
-        window.fetch("/mock-state/streamly", {
+    if (!syncRemote) return Promise.resolve();
+    try {
+      return window.fetch(STATE_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ state }),
           keepalive: true,
-        }).catch(() => {});
-      } catch (_err) {
-        // Ignore network errors in offline/file-only mode
-      }
+        }).then((res) => {
+          if (!res.ok) throw new Error(`State sync failed (${res.status}).`);
+        });
+    } catch (err) {
+      return Promise.reject(err);
     }
   }
 
   async function hydrateRemoteState() {
     try {
-      const res = await window.fetch("/mock-state/streamly", { cache: "no-store" });
+      const res = await window.fetch(STATE_URL, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data || !data.state) return;
@@ -410,13 +413,16 @@
     if (confirmCancellationBtn) {
       confirmCancellationBtn.addEventListener("click", () => {
         if (state.status === "Cancelled") return;
-        saveState({
+        const sync = saveState({
           status: "Cancelled",
           cancelledAt: new Date().toISOString(),
           confirmationId: generateConfirmationId(),
         });
         clearToast();
         showView("confirm");
+        sync.catch(() => {
+          showToast("Cancellation is shown here, but the shared site state could not be updated.");
+        });
       });
     }
 
@@ -424,18 +430,13 @@
     const resetDemoBtn = document.getElementById("reset-demo-btn");
     if (resetDemoBtn) {
       resetDemoBtn.addEventListener("click", () => {
-        saveState({ ...DEFAULT_STATE }, { syncRemote: false });
-        try {
-          window.fetch("/mock-state/streamly/reset", {
-            method: "POST",
-            keepalive: true,
-          }).catch(() => {});
-        } catch (_err) {
-          // Ignore network errors
-        }
+        const sync = saveState({ ...DEFAULT_STATE });
         clearToast();
         showView("home");
-        showToast("Demo reset: Streamly subscription is Active again.");
+        sync.then(
+          () => showToast("Demo reset: Streamly subscription is Active again."),
+          () => showToast("Demo reset locally, but the shared state could not be updated.")
+        );
       });
     }
 
