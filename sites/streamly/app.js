@@ -4,6 +4,22 @@
   const STORAGE_KEY = "streamly_subscription_state";
   const COUNTDOWN_START_SECONDS = 4 * 60 + 59; // Fake 04:59 urgency timer
 
+  function resolveApiBase() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const raw = params.get("api");
+      if (raw && /^https?:\/\//i.test(raw)) {
+        return raw.replace(/\/+$/, "");
+      }
+    } catch (_err) {
+      // Ignore URL parsing errors
+    }
+    return "";
+  }
+
+  const API_BASE = resolveApiBase();
+  const MOCK_STATE_URL = `${API_BASE}/mock-state/streamly`;
+
   const DEFAULT_STATE = {
     status: "Active",
     cancelledAt: null,
@@ -57,6 +73,25 @@
     }
   }
 
+  function syncRemoteState(url, body) {
+    try {
+      const init = {
+        method: "POST",
+        keepalive: true,
+      };
+      if (body !== undefined) {
+        init.headers = { "Content-Type": "application/json" };
+        init.body = JSON.stringify(body);
+      }
+      const promise = window.fetch(url, init).catch(() => {});
+      window.__VETO_SYNC_PROMISE__ = promise;
+      return promise;
+    } catch (_err) {
+      // Ignore network errors in offline/file-only mode
+      return Promise.resolve();
+    }
+  }
+
   function saveState(nextState, { syncRemote = true } = {}) {
     state = nextState;
     try {
@@ -65,40 +100,34 @@
       // Ignore storage errors (e.g. restricted browsing mode)
     }
     if (syncRemote) {
-      try {
-        window.fetch("/mock-state/streamly", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ state }),
-          keepalive: true,
-        }).catch(() => {});
-      } catch (_err) {
-        // Ignore network errors in offline/file-only mode
-      }
+      syncRemoteState(MOCK_STATE_URL, { state });
     }
   }
 
   async function hydrateRemoteState() {
     try {
-      const res = await window.fetch("/mock-state/streamly", { cache: "no-store" });
+      const res = await window.fetch(MOCK_STATE_URL, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data || !data.state) return;
       const remote = data.state;
-      if (remote.status === "Cancelled") {
-        saveState(
-          {
-            status: "Cancelled",
-            cancelledAt: remote.cancelledAt || null,
-            confirmationId: remote.confirmationId || null,
-          },
-          { syncRemote: false }
-        );
-      } else {
-        saveState({ ...DEFAULT_STATE }, { syncRemote: false });
+      const nextState =
+        remote.status === "Cancelled"
+          ? {
+              status: "Cancelled",
+              cancelledAt: remote.cancelledAt || null,
+              confirmationId: remote.confirmationId || null,
+            }
+          : { ...DEFAULT_STATE };
+      const changed =
+        nextState.status !== state.status ||
+        nextState.cancelledAt !== state.cancelledAt ||
+        nextState.confirmationId !== state.confirmationId;
+      saveState(nextState, { syncRemote: false });
+      if (changed || !window.__VETO_HYDRATED__) {
+        renderSubscriptionState();
+        showView(parseHashView(), false);
       }
-      renderSubscriptionState();
-      showView(parseHashView(), false);
     } catch (_err) {
       // Fallback silently to localStorage when backend is unavailable
     } finally {
@@ -425,14 +454,7 @@
     if (resetDemoBtn) {
       resetDemoBtn.addEventListener("click", () => {
         saveState({ ...DEFAULT_STATE }, { syncRemote: false });
-        try {
-          window.fetch("/mock-state/streamly/reset", {
-            method: "POST",
-            keepalive: true,
-          }).catch(() => {});
-        } catch (_err) {
-          // Ignore network errors
-        }
+        syncRemoteState(`${MOCK_STATE_URL}/reset`);
         clearToast();
         showView("home");
         showToast("Demo reset: Streamly subscription is Active again.");
@@ -441,6 +463,16 @@
 
     window.addEventListener("hashchange", () => {
       showView(parseHashView(), false);
+    });
+
+    window.addEventListener("focus", () => {
+      hydrateRemoteState();
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        hydrateRemoteState();
+      }
     });
   }
 

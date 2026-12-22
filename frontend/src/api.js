@@ -12,6 +12,7 @@ async function request(path, { method = 'GET', body, token } = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
     method,
     headers,
+    cache: method === 'GET' ? 'no-store' : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
@@ -31,6 +32,10 @@ async function request(path, { method = 'GET', body, token } = {}) {
   }
 
   return res.json();
+}
+
+export function getMockSiteUrl(site) {
+  return `${API_BASE}/sites/${encodeURIComponent(site)}/index.html`;
 }
 
 export function fetchWorkflows() {

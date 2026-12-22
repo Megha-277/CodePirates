@@ -6,6 +6,7 @@ import {
   downloadEvidence,
   fetchWorkflows,
   getMockSiteState,
+  getSession,
   resetMockSiteState,
   runSession,
   verifyChain,
@@ -16,6 +17,40 @@ import EvidencePanel from './components/EvidencePanel';
 import MandateCard from './components/MandateCard';
 
 const THEME_STORAGE_KEY = 'veto_dashboard_theme';
+const SESSION_STORAGE_KEY = 'veto_active_session';
+
+function readStoredSession() {
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.sessionId === 'string' && typeof parsed.sessionToken === 'string') {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredSession(sessionId, sessionToken) {
+  try {
+    window.sessionStorage.setItem(
+      SESSION_STORAGE_KEY,
+      JSON.stringify({ sessionId, sessionToken })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearStoredSession() {
+  try {
+    window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function readInitialTheme() {
   try {
@@ -147,10 +182,46 @@ export default function App() {
         if (!mounted) return;
         setError(`Could not reach VETO backend: ${err.message}`);
       });
+
+    const stored = readStoredSession();
+    if (stored) {
+      getSession(stored.sessionId, stored.sessionToken)
+        .then((restored) => {
+          if (!mounted) return;
+          setSessionId(stored.sessionId);
+          setSessionToken(stored.sessionToken);
+          setSessionData(restored);
+          setActiveView('session');
+        })
+        .catch(() => {
+          clearStoredSession();
+        });
+    }
+
     return () => {
       mounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    const syncVisibleStates = () => {
+      if (document.visibilityState === 'visible') {
+        refreshAllMockStates();
+      }
+    };
+    window.addEventListener('focus', syncVisibleStates);
+    document.addEventListener('visibilitychange', syncVisibleStates);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !busy) {
+        refreshAllMockStates();
+      }
+    }, 5000);
+    return () => {
+      window.removeEventListener('focus', syncVisibleStates);
+      document.removeEventListener('visibilitychange', syncVisibleStates);
+      window.clearInterval(intervalId);
+    };
+  }, [busy]);
 
   function handleSelectSite(site) {
     setSelectedSite(site);
@@ -190,12 +261,13 @@ export default function App() {
       });
       setSessionId(created.session_id);
       setSessionToken(created.session_token);
+      saveStoredSession(created.session_id, created.session_token);
       setSessionData(created);
       setActiveView('session');
 
       const progressed = await runSession(created.session_id, created.session_token);
       setSessionData(progressed);
-      refreshAllMockStates([selectedSite]);
+      await refreshAllMockStates([selectedSite]);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -210,7 +282,7 @@ export default function App() {
     try {
       const updated = await approveDecision(sessionId, sessionToken, decisionId);
       setSessionData(updated);
-      refreshAllMockStates([updated?.session?.site || selectedSite]);
+      await refreshAllMockStates([updated?.session?.site || selectedSite]);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -257,15 +329,18 @@ export default function App() {
   }
 
   function handleResetSession() {
+    clearStoredSession();
     setSessionId('');
     setSessionToken('');
     setSessionData(null);
     setActiveView('dashboard');
     setError('');
+    refreshAllMockStates();
   }
 
   function handleBackToDashboard() {
     setActiveView('dashboard');
+    refreshAllMockStates();
   }
 
   function handleResumeSession() {

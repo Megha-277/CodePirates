@@ -942,6 +942,10 @@ async def _run_pipeline_until_pause_or_done(
         )
         exec_result = await executor.execute_async(next_decision, page)
         await page.wait_for_timeout(120)
+        try:
+            await page.evaluate("() => window.__VETO_SYNC_PROMISE__ || null")
+        except Exception:
+            pass
         screenshot = await recorder.capture_screenshot_async(
             session_id, f"step{step}_{next_decision.proposal.kind}", page
         )
@@ -1109,7 +1113,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    if path.startswith("/session"):
+    if path.startswith("/session") or path.startswith("/mock-state/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1470,6 +1474,10 @@ async def approve_decision(
                     executor.clear_scan(managed.active_scan_id)
                     managed.active_scan_id = ""
             await managed.page.wait_for_timeout(150)
+            try:
+                await managed.page.evaluate("() => window.__VETO_SYNC_PROMISE__ || null")
+            except Exception:
+                pass
             screenshot = await recorder.capture_screenshot_async(
                 session_id, "post_approval_execution", managed.page
             )

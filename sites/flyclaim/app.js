@@ -2,6 +2,22 @@
   "use strict";
 
   const STORAGE_KEY = "flyclaim_enquiry_state";
+
+  function resolveApiBase() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const raw = params.get("api");
+      if (raw && /^https?:\/\//i.test(raw)) {
+        return raw.replace(/\/+$/, "");
+      }
+    } catch (_err) {
+      // Ignore URL parsing errors
+    }
+    return "";
+  }
+
+  const API_BASE = resolveApiBase();
+  const MOCK_STATE_URL = `${API_BASE}/mock-state/flyclaim`;
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const FLIGHT_RE = /^[A-Za-z0-9]{2,3}\s?\d{1,4}[A-Za-z]?$/;
 
@@ -36,6 +52,24 @@
     }
   }
 
+  function syncRemoteState(url, body) {
+    try {
+      const init = {
+        method: "POST",
+        keepalive: true,
+      };
+      if (body !== undefined) {
+        init.headers = { "Content-Type": "application/json" };
+        init.body = JSON.stringify(body);
+      }
+      const promise = window.fetch(url, init).catch(() => {});
+      window.__VETO_SYNC_PROMISE__ = promise;
+      return promise;
+    } catch (_err) {
+      return Promise.resolve();
+    }
+  }
+
   function saveState(record, { syncRemote = true } = {}) {
     submittedState = record;
     try {
@@ -44,16 +78,7 @@
       // Ignore storage errors in restricted browsing modes
     }
     if (syncRemote) {
-      try {
-        window.fetch("/mock-state/flyclaim", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ state: record }),
-          keepalive: true,
-        }).catch(() => {});
-      } catch (_err) {
-        // Ignore network errors
-      }
+      syncRemoteState(MOCK_STATE_URL, { state: record });
     }
   }
 
@@ -65,20 +90,13 @@
       // Ignore storage errors
     }
     if (syncRemote) {
-      try {
-        window.fetch("/mock-state/flyclaim/reset", {
-          method: "POST",
-          keepalive: true,
-        }).catch(() => {});
-      } catch (_err) {
-        // Ignore network errors
-      }
+      syncRemoteState(`${MOCK_STATE_URL}/reset`);
     }
   }
 
   async function hydrateRemoteState() {
     try {
-      const res = await window.fetch("/mock-state/flyclaim", { cache: "no-store" });
+      const res = await window.fetch(MOCK_STATE_URL, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data) return;
@@ -422,5 +440,15 @@
       showFormStep();
     }
     hydrateRemoteState();
+  });
+
+  window.addEventListener("focus", () => {
+    hydrateRemoteState();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      hydrateRemoteState();
+    }
   });
 })();
