@@ -289,3 +289,64 @@ class TestMockStatePersistenceAndSync:
 
         asyncio.run(_run())
 
+    def test_production_url_config_cors_and_recorder_export(
+        self, isolated_env, monkeypatch: pytest.MonkeyPatch
+    ):
+        # Local dev defaults when production env vars are unset
+        for var in (
+            "VETO_ENV",
+            "RENDER",
+            "RENDER_EXTERNAL_URL",
+            "VETO_PUBLIC_FRONTEND_URL",
+            "VETO_PUBLIC_BACKEND_URL",
+            "VETO_MOCK_SITE_BASE_URL",
+            "VETO_CORS_ORIGINS",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        assert main.is_production() is False
+        assert any("localhost" in o for o in main._get_cors_origins())
+
+        # Production Render configuration
+        monkeypatch.setenv("RENDER", "true")
+        assert main.is_production() is True
+        assert main.get_public_frontend_url() == "https://codepirates-frontend.onrender.com"
+        assert main.get_public_backend_url() == "https://codepirates.onrender.com"
+        assert main.get_mock_site_base_url() == "https://codepirates-frontend.onrender.com/sites"
+        assert (
+            main.get_target_site_url("streamly")
+            == "https://codepirates-frontend.onrender.com/sites/streamly/index.html"
+        )
+        assert (
+            main.get_target_site_url("flyclaim")
+            == "https://codepirates-frontend.onrender.com/sites/flyclaim/index.html"
+        )
+        assert (
+            main.get_target_site_url("cookienest")
+            == "https://codepirates-frontend.onrender.com/sites/cookienest/index.html"
+        )
+
+        prod_cors = main._get_cors_origins()
+        assert "https://codepirates-frontend.onrender.com" in prod_cors
+        assert "https://codepirates.onrender.com" in prod_cors
+        assert not any("localhost" in o or "127.0.0.1" in o for o in prod_cors)
+
+        assert main._is_allowed_browser_url(
+            "https://codepirates-frontend.onrender.com/sites/streamly/index.html"
+        )
+        assert main._is_allowed_browser_url(
+            "https://codepirates.onrender.com/mock-state/streamly"
+        )
+        assert not main._is_allowed_browser_url("https://evil.example.com/steal")
+
+        # Recorder export normalizes session.current_url to public URL while keeping chain intact
+        created = main.create_session(main.CreateSessionRequest(site="streamly"))
+        sid = created["session_id"]
+        db.update_session(sid, current_url="http://127.0.0.1:54321/streamly/index.html#confirm")
+        bundle = recorder.build_evidence_bundle(sid)
+        assert bundle["public_frontend_url"] == "https://codepirates-frontend.onrender.com"
+        assert (
+            bundle["session"]["current_url"]
+            == "https://codepirates-frontend.onrender.com/sites/streamly/index.html#confirm"
+        )
+        assert bundle["chain_integrity"]["valid"] is True
+

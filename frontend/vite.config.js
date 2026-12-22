@@ -3,11 +3,16 @@ import path from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
+const DEFAULT_PROD_API_BASE = 'https://codepirates.onrender.com';
+
 function injectMockSiteApiBase() {
   return {
     name: 'inject-mock-site-api-base',
+    apply: 'build',
     closeBundle() {
-      const apiBase = (process.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+      const apiBase = (
+        process.env.VITE_API_BASE_URL || DEFAULT_PROD_API_BASE
+      ).trim().replace(/\/+$/, '');
       if (!apiBase) return;
       const sitesDir = path.resolve(__dirname, 'dist', 'sites');
       if (!fs.existsSync(sitesDir)) return;
