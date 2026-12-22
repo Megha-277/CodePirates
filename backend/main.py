@@ -562,9 +562,10 @@ class BrowserSessionManager:
                     return self._browser
                 headless = _is_headless()
                 explicit_channel = _get_browser_channel()
-                candidates: list[Optional[str]] = (
-                    [explicit_channel] if explicit_channel else ["chrome", None, "msedge"]
-                )
+                # A server install should use the Playwright-managed Chromium
+                # installed during build. Branded Chrome/Edge channels are
+                # opt-in because they are not present on Render's Python runtime.
+                candidates: list[Optional[str]] = [explicit_channel or None]
                 last_exc: Optional[Exception] = None
                 for channel in candidates:
                     try:

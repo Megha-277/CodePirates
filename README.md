@@ -35,7 +35,7 @@ cd ..
 copy .env.example .env          # Linux/macOS: cp .env.example .env
 ```
 
-VETO opens visible installed Chrome by default, then falls back to bundled Chromium or Edge. Set `VETO_HEADLESS=true` for headless mode or `VETO_BROWSER_CHANNEL=msedge` to prefer Edge.
+VETO uses Playwright-managed Chromium by default. Set `VETO_HEADLESS=true` for headless mode. Set `VETO_BROWSER_CHANNEL=chrome` or `msedge` only if that branded browser is installed on the host.
 
 To let VETO use a Chrome session you started, launch Chrome with remote debugging enabled and set `VETO_BROWSER_CDP_ENDPOINT=http://127.0.0.1:9222`. For example, on Linux:
 
