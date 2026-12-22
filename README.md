@@ -35,7 +35,17 @@ cd ..
 copy .env.example .env          # Linux/macOS: cp .env.example .env
 ```
 
-If Playwright's bundled Chromium fails to launch on Windows, VETO automatically falls back to installed Chrome or Edge (override via `VETO_BROWSER_CHANNEL=chrome` or `msedge`).
+VETO opens visible installed Chrome by default, then falls back to bundled Chromium or Edge. Set `VETO_HEADLESS=true` for headless mode or `VETO_BROWSER_CHANNEL=msedge` to prefer Edge.
+
+To let VETO use a Chrome session you started, launch Chrome with remote debugging enabled and set `VETO_BROWSER_CDP_ENDPOINT=http://127.0.0.1:9222`. For example, on Linux:
+
+```bash
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.config/google-chrome-veto"
+```
+
+Sign in to that dedicated profile if the task needs an authenticated session, then restart the VETO backend. VETO opens and closes its own tab in connected Chrome; it does not close Chrome. Chrome requires a non-default user data directory for remote debugging, so this uses a dedicated profile rather than your ordinary Chrome profile.
+
+To run the Streamly workflow against the deployed page, set `VETO_STREAMLY_URL=https://codepirates-frontend.onrender.com/sites/streamly/index.html` in the **backend** environment and restart the backend. VETO will open that page, allow requests only to its configured origin, and route the page's `/mock-state/streamly` requests to the backend's mock-state store. Leave the variable unset to use the bundled local Streamly page.
 
 ## Run
 

@@ -113,6 +113,10 @@ def _get_browser_channel() -> str:
     return os.environ.get("VETO_BROWSER_CHANNEL", "").strip()
 
 
+def _get_browser_cdp_endpoint() -> str:
+    return os.environ.get("VETO_BROWSER_CDP_ENDPOINT", "").strip()
+
+
 # ---------------------------------------------------------------------------
 # Local mock-site static HTTP server (strictly loopback, strictly sites/)
 # ---------------------------------------------------------------------------
@@ -194,7 +198,14 @@ class MockSiteServer:
 
     def site_url(self, site: str) -> str:
         if site not in _ALLOWED_SITES:
-            raise ValueError(f"Unsupported site '{site}'. Navigation restricted to mock sites.")
+            raise ValueError(f"Unsupported site '{site}'.")
+        if site == "streamly":
+            deployed_url = os.environ.get("VETO_STREAMLY_URL", "").strip()
+            if deployed_url:
+                parsed = urlparse(deployed_url)
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                    raise ValueError("VETO_STREAMLY_URL must be an absolute HTTP(S) URL.")
+                return deployed_url
         base = self.ensure_started()
         return f"{base}/{site}/index.html"
 
@@ -208,6 +219,18 @@ class MockSiteServer:
         return (
             parsed.path.startswith("/mock-state/")
             or any(parsed.path.startswith(f"/{site}/") for site in _ALLOWED_SITES)
+        )
+
+    @staticmethod
+    def is_deployed_streamly_url(url: str) -> bool:
+        target = os.environ.get("VETO_STREAMLY_URL", "").strip()
+        if not target or not url:
+            return False
+        configured = urlparse(target)
+        requested = urlparse(url)
+        return (
+            requested.scheme == configured.scheme
+            and requested.netloc == configured.netloc
         )
 
     def stop(self) -> None:
@@ -356,10 +379,18 @@ async def _page_state_key(page: Page) -> str:
 # ---------------------------------------------------------------------------
 
 class ManagedBrowserSession:
-    def __init__(self, context: BrowserContext, page: Page, site: str) -> None:
+    def __init__(
+        self,
+        context: BrowserContext,
+        page: Page,
+        site: str,
+        *,
+        owns_context: bool = True,
+    ) -> None:
         self.context = context
         self.page = page
         self.site = site
+        self.owns_context = owns_context
         self.lock = asyncio.Lock()
         self.recorded_block_keys: set[tuple[str, str]] = set()
         self.recorded_detection_keys: set[tuple[str, str, str]] = set()
@@ -381,6 +412,7 @@ class BrowserSessionManager:
     def __init__(self) -> None:
         self._pw: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
+        self._attached_via_cdp = False
         self._sessions: dict[str, ManagedBrowserSession] = {}
         self._init_lock: Optional[asyncio.Lock] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -475,6 +507,7 @@ class BrowserSessionManager:
             self._init_lock = asyncio.Lock()
             self._pw = None
             self._browser = None
+            self._attached_via_cdp = False
             self._sessions.clear()
         return self._init_lock
 
@@ -490,6 +523,7 @@ class BrowserSessionManager:
                 )
         async with self._get_lock():
             if self._browser is None or not self._browser.is_connected():
+                self._attached_via_cdp = False
                 if self._pw is None:
                     try:
                         self._pw = await async_playwright().start()
@@ -500,10 +534,23 @@ class BrowserSessionManager:
                             _format_exception(exc),
                         )
                         raise
+                cdp_endpoint = _get_browser_cdp_endpoint()
+                if cdp_endpoint:
+                    try:
+                        self._browser = await self._pw.chromium.connect_over_cdp(cdp_endpoint)
+                        self._attached_via_cdp = True
+                        logger.info("Connected to existing Chrome over CDP at %s", cdp_endpoint)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            "Could not connect to Chrome over CDP. Start Chrome with remote "
+                            "debugging enabled and set VETO_BROWSER_CDP_ENDPOINT to its local endpoint."
+                        ) from exc
+                if self._browser is not None:
+                    return self._browser
                 headless = _is_headless()
                 explicit_channel = _get_browser_channel()
                 candidates: list[Optional[str]] = (
-                    [explicit_channel] if explicit_channel else [None, "chrome", "msedge"]
+                    [explicit_channel] if explicit_channel else ["chrome", None, "msedge"]
                 )
                 last_exc: Optional[Exception] = None
                 for channel in candidates:
@@ -535,15 +582,58 @@ class BrowserSessionManager:
             return existing
 
         browser = await self._ensure_browser()
-        context = await browser.new_context(viewport={"width": 1280, "height": 840})
+        owns_context = not self._attached_via_cdp
+        if owns_context:
+            context = await browser.new_context(viewport={"width": 1280, "height": 840})
+        else:
+            contexts = browser.contexts
+            if not contexts:
+                raise RuntimeError("Connected Chrome has no available browser context.")
+            context = contexts[0]
         page = await context.new_page()
 
-        # Restrict browser navigation strictly to the local mock-site server.
+        # Use the local mock URL by default, or the explicitly configured
+        # Streamly origin when running against the deployed site.
         target_url = mock_server.site_url(site)
 
         async def _route_guard(route: Any) -> None:
             req_url = route.request.url
-            if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
+            deployed_streamly = mock_server.is_deployed_streamly_url(req_url)
+            if mock_server.is_allowed_url(req_url) or deployed_streamly or req_url.startswith("data:"):
+                # The deployed static frontend has no /mock-state API. Bridge its
+                # same-origin calls to this backend's durable mock-state store.
+                if (
+                    deployed_streamly
+                    and urlparse(req_url).path.rstrip("/")
+                    in {"/mock-state/streamly", "/mock-state/streamly/reset"}
+                ):
+                    path = urlparse(req_url).path.rstrip("/")
+                    if path.endswith("/reset") and route.request.method == "POST":
+                        state_value = db.reset_mock_site_state("streamly")
+                    elif path == "/mock-state/streamly" and route.request.method == "GET":
+                        state_value = db.get_mock_site_state("streamly")
+                    elif path == "/mock-state/streamly" and route.request.method == "POST":
+                        try:
+                            payload = route.request.post_data_json
+                        except Exception:
+                            payload = {}
+                        state_value = db.set_mock_site_state(
+                            "streamly",
+                            payload.get("state") if isinstance(payload, dict) and "state" in payload else payload,
+                        )
+                    else:
+                        await route.fulfill(
+                            status=405,
+                            content_type="application/json",
+                            body='{"detail":"Method not allowed."}',
+                        )
+                        return
+                    await route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"site": "streamly", "state": state_value}),
+                    )
+                    return
                 await route.continue_()
             else:
                 await route.abort()
@@ -555,7 +645,12 @@ class BrowserSessionManager:
         except Exception:
             pass
 
-        managed = ManagedBrowserSession(context=context, page=page, site=site)
+        managed = ManagedBrowserSession(
+            context=context,
+            page=page,
+            site=site,
+            owns_context=owns_context,
+        )
         self._sessions[session_id] = managed
         return managed
 
@@ -569,19 +664,26 @@ class BrowserSessionManager:
                 executor.clear_scan(managed.active_scan_id)
                 managed.active_scan_id = ""
             try:
-                await managed.context.close()
+                if managed.owns_context:
+                    await managed.context.close()
+                else:
+                    await managed.page.close()
             except Exception:
                 logger.exception("Error closing browser context for session %s", session_id)
 
     async def _shutdown_on_current_loop(self) -> None:
         for sid in list(self._sessions.keys()):
             await self.close_session(sid)
-        if self._browser is not None:
+        if self._browser is not None and not self._attached_via_cdp:
             try:
                 await self._browser.close()
             except Exception:
                 logger.exception("Error closing Chromium browser during shutdown")
             self._browser = None
+        elif self._attached_via_cdp:
+            # Stop Playwright's CDP connection without closing the user's Chrome.
+            self._browser = None
+            self._attached_via_cdp = False
         if self._pw is not None:
             try:
                 await self._pw.stop()
