@@ -7,7 +7,19 @@
   function resolveApiBase() {
     try {
       const param = new URLSearchParams(window.location.search).get("api");
-      const raw = (param || window.VETO_API_BASE_URL || "").trim();
+      if (param && param.trim()) {
+        try {
+          window.sessionStorage.setItem("veto_api_base", param.trim());
+        } catch (_e) {}
+      }
+      const saved = (() => {
+        try {
+          return window.sessionStorage.getItem("veto_api_base") || "";
+        } catch (_e) {
+          return "";
+        }
+      })();
+      const raw = (param || window.VETO_API_BASE_URL || saved || "").trim();
       if (!raw) return "";
       const parsed = new URL(raw);
       if (parsed.protocol === "http:" || parsed.protocol === "https:") {
@@ -120,7 +132,8 @@
 
       const changed =
         nextState.status !== state.status ||
-        nextState.confirmationId !== state.confirmationId;
+        nextState.confirmationId !== state.confirmationId ||
+        nextState.cancelledAt !== state.cancelledAt;
 
       if (changed || isInitial) {
         saveState(nextState, { syncRemote: false });

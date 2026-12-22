@@ -108,7 +108,10 @@ export default function App() {
   }, [theme]);
 
   async function refreshAllMockStates(siteList) {
-    const knownMockSites = workflows.filter((w) => !w.is_real_site).map((w) => w.site);
+    const knownMockSites =
+      workflows.length > 0
+        ? workflows.filter((w) => !w.is_real_site).map((w) => w.site)
+        : ['streamly', 'cookienest', 'flyclaim'];
     const mockSites = (siteList || knownMockSites)
       .filter((s) => Boolean(s) && knownMockSites.includes(s));
     if (mockSites.length === 0) return;
