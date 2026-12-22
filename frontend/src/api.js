@@ -1,11 +1,5 @@
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
-export function getMockSiteUrl(site) {
-  const path = `/sites/${encodeURIComponent(site)}/index.html`;
-  if (!API_BASE) return path;
-  return `${path}?api=${encodeURIComponent(API_BASE)}`;
-}
-
 async function request(path, { method = 'GET', body, token } = {}) {
   const headers = {};
   if (body !== undefined) {
@@ -53,10 +47,10 @@ export function resetMockSiteState(site) {
   });
 }
 
-export function createSession({ site, mode, mandate, task_inputs }) {
+export function createSession({ site, mode, mandate }) {
   return request('/session', {
     method: 'POST',
-    body: { site, mode, mandate, task_inputs },
+    body: { site, mode, mandate },
   });
 }
 

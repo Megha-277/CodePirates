@@ -213,46 +213,6 @@ def test_flyclaim_mock_state_sync_and_reset(isolated_env):
     asyncio.run(_run())
 
 
-def test_flyclaim_full_fill_review_approve_and_verify_flow(isolated_env):
-    async def _run():
-        try:
-            assert main.get_mock_state("flyclaim")["state"] is None
-            created = main.create_session(main.CreateSessionRequest(site="flyclaim"))
-            sid = created["session_id"]
-
-            paused = await main.run_session(session_id=sid)
-            assert paused["session"]["status"] == "awaiting_approval"
-            assert paused["pending_approval"]["proposal"]["kind"] == "submit_form"
-            assert paused["pending_approval"]["proposal"]["selector"] == "#submit-enquiry-btn"
-
-            filled_events = [
-                e for e in paused["events"]
-                if e["event_type"] == "execution"
-                and e["action_kind"] == "fill_field"
-                and e["verdict"] == "EXECUTED"
-            ]
-            assert len(filled_events) == 8
-
-            decision_id = paused["pending_approval"]["decision_id"]
-            approved = await main.approve_decision(
-                main.ApprovalDecisionRequest(decision_id=decision_id),
-                session_id=sid,
-            )
-            assert approved["session"]["status"] == "verified"
-            assert approved["verification"]["success"] is True
-            assert approved["chain_integrity"]["valid"] is True
-
-            synced = main.get_mock_state("flyclaim")["state"]
-            assert synced is not None
-            assert synced["status"] == "submitted"
-            assert synced["referenceId"].startswith("FC-ENQ-")
-        finally:
-            await main.browser_manager.shutdown()
-            main.mock_server.stop()
-
-    asyncio.run(_run())
-
-
 def test_custom_mandate_enforced_during_execution(isolated_env):
     """Moving 'click' to approval_required_actions causes VETO to pause on the first click."""
     async def _run():

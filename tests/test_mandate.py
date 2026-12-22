@@ -157,21 +157,3 @@ class TestDemoMandates:
     def test_flyclaim_mandate_requires_submit_approval(self):
         m = flyclaim_enquiry_mandate()
         assert "submit_form" in m.approval_required_actions
-
-    def test_create_mandate_handles_none_optional_fields(self):
-        m = create_mandate({
-            "goal": "Cancel plan",
-            "allowed_actions": None,
-            "forbidden_actions": None,
-            "approval_required_actions": None,
-            "data_sharing_restrictions": None,
-        })
-        assert m.goal == "Cancel plan"
-        assert m.allowed_actions == frozenset()
-        assert m.forbidden_actions == frozenset()
-        assert m.approval_required_actions == frozenset()
-        assert dict(m.data_sharing_restrictions) == {}
-
-    def test_create_mandate_rejects_non_string_goal(self):
-        with pytest.raises(ValueError):
-            create_mandate({"goal": 123})

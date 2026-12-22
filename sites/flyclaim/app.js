@@ -2,23 +2,6 @@
   "use strict";
 
   const STORAGE_KEY = "flyclaim_enquiry_state";
-
-  function resolveApiBase() {
-    try {
-      const param = new URLSearchParams(window.location.search).get("api");
-      const raw = (param || window.VETO_API_BASE_URL || "").trim();
-      if (!raw) return "";
-      const parsed = new URL(raw);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        return parsed.origin;
-      }
-    } catch (_err) {
-      // ignore invalid URL override
-    }
-    return "";
-  }
-
-  const API_BASE = resolveApiBase();
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const FLIGHT_RE = /^[A-Za-z0-9]{2,3}\s?\d{1,4}[A-Za-z]?$/;
 
@@ -34,7 +17,6 @@
 
   let submittedState = loadState();
   let toastTimeoutId = null;
-  let lastLocalMutationAt = 0;
 
   // ---------------------------------------------------------------------------
   // Persistence (localStorage with safe fallback)
@@ -56,9 +38,6 @@
 
   function saveState(record, { syncRemote = true } = {}) {
     submittedState = record;
-    if (syncRemote) {
-      lastLocalMutationAt = Date.now();
-    }
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(record));
     } catch (_err) {
@@ -66,7 +45,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch(`${API_BASE}/mock-state/flyclaim`, {
+        window.fetch("/mock-state/flyclaim", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ state: record }),
@@ -80,9 +59,6 @@
 
   function clearState({ syncRemote = true } = {}) {
     submittedState = null;
-    if (syncRemote) {
-      lastLocalMutationAt = Date.now();
-    }
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch (_err) {
@@ -90,7 +66,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch(`${API_BASE}/mock-state/flyclaim/reset`, {
+        window.fetch("/mock-state/flyclaim/reset", {
           method: "POST",
           keepalive: true,
         }).catch(() => {});
@@ -100,35 +76,23 @@
     }
   }
 
-  async function hydrateRemoteState({ isInitial = false } = {}) {
-    if (!isInitial && Date.now() - lastLocalMutationAt < 1000) {
-      return;
-    }
+  async function hydrateRemoteState() {
     try {
-      const res = await window.fetch(`${API_BASE}/mock-state/flyclaim`, { cache: "no-store" });
+      const res = await window.fetch("/mock-state/flyclaim", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data) return;
-      const currentJson = JSON.stringify(submittedState || null);
       if (data.state && data.state.status === "submitted" && data.state.enquiry) {
-        if (JSON.stringify(data.state) !== currentJson || isInitial) {
-          saveState(data.state, { syncRemote: false });
-          showConfirmationStep(submittedState);
-        }
+        saveState(data.state, { syncRemote: false });
+        showConfirmationStep(submittedState);
       } else if (data.state === null) {
-        if (submittedState !== null || isInitial) {
-          clearState({ syncRemote: false });
-          const form = document.getElementById("enquiry-form");
-          if (form) form.reset();
-          showFormStep();
-        }
+        clearState({ syncRemote: false });
+        showFormStep();
       }
     } catch (_err) {
       // Fallback silently to localStorage when backend is unavailable
     } finally {
-      if (isInitial) {
-        window.__VETO_HYDRATED__ = true;
-      }
+      window.__VETO_HYDRATED__ = true;
     }
   }
 
@@ -457,18 +421,6 @@
     } else {
       showFormStep();
     }
-    hydrateRemoteState({ isInitial: true });
-
-    window.addEventListener("focus", () => hydrateRemoteState());
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        hydrateRemoteState();
-      }
-    });
-    window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        hydrateRemoteState();
-      }
-    }, 1500);
+    hydrateRemoteState();
   });
 })();

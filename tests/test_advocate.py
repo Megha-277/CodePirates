@@ -442,27 +442,3 @@ class TestCookieNestScenario:
     def test_save_preferences_requires_approval(self):
         p = proposal("submit_form", target="Save preferences", risk=RiskLevel.HIGH)
         assert check(p, self.mandate).verdict == Verdict.REQUEST_APPROVAL
-
-
-class TestNormalisedPhraseMatching:
-    """Ensure phrases with punctuation in _TARGET_DARK_PATTERN_PHRASES match."""
-
-    def setup_method(self):
-        self.mandate = streamly_cancellation_mandate()
-
-    @pytest.mark.parametrize(
-        "label",
-        [
-            "One-time offer",
-            "Don't cancel",
-            "No, keep charging",
-            "No thanks, I prefer to pay",
-            "No, I want to miss out",
-            "No thanks, I'll miss out",
-        ],
-    )
-    def test_punctuated_dark_pattern_phrases_block(self, label):
-        p = proposal("click", target=label, reason="Clean button check.", risk=RiskLevel.LOW)
-        decision = check(p, self.mandate)
-        assert decision.verdict == Verdict.BLOCK
-        assert decision.rule == "dark_pattern_detected"

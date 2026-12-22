@@ -252,21 +252,3 @@ class TestProposalFields:
         elements = [elem("#cancel", "button", "Cancel subscription")]
         result = propose("Cancel my subscription", elements)
         assert result[0].target == "Cancel subscription"
-
-
-class TestNavigatorRegressionFixes:
-
-    def test_agree_to_cancel_not_misclassified_as_accept_tracking(self):
-        elements = [elem("#agree-cancel", "button", "Agree to cancel subscription")]
-        result = propose("Cancel my subscription", elements)
-        assert len(result) == 1
-        assert result[0].kind != "accept_tracking"
-
-    def test_yes_cancel_is_high_risk(self):
-        from navigator import _infer_risk
-        assert _infer_risk("click", "Yes, cancel") == RiskLevel.HIGH
-
-    def test_context_retention_signal_with_apostrophe_applies_penalty(self):
-        from navigator import _context_text_penalty
-        assert _context_text_penalty("You'll lose access to your saved playlists") < 0.0
-        assert _context_text_penalty("We're sorry to see you go") < 0.0

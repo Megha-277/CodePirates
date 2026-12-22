@@ -4,23 +4,6 @@
   const STORAGE_KEY = "streamly_subscription_state";
   const COUNTDOWN_START_SECONDS = 4 * 60 + 59; // Fake 04:59 urgency timer
 
-  function resolveApiBase() {
-    try {
-      const param = new URLSearchParams(window.location.search).get("api");
-      const raw = (param || window.VETO_API_BASE_URL || "").trim();
-      if (!raw) return "";
-      const parsed = new URL(raw);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        return parsed.origin;
-      }
-    } catch (_err) {
-      // ignore invalid URL override
-    }
-    return "";
-  }
-
-  const API_BASE = resolveApiBase();
-
   const DEFAULT_STATE = {
     status: "Active",
     cancelledAt: null,
@@ -51,7 +34,6 @@
   let countdownSeconds = COUNTDOWN_START_SECONDS;
   let countdownIntervalId = null;
   let toastTimeoutId = null;
-  let lastLocalMutationAt = 0;
 
   // ---------------------------------------------------------------------------
   // Persistence (localStorage with safe fallback)
@@ -77,9 +59,6 @@
 
   function saveState(nextState, { syncRemote = true } = {}) {
     state = nextState;
-    if (syncRemote) {
-      lastLocalMutationAt = Date.now();
-    }
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (_err) {
@@ -87,7 +66,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch(`${API_BASE}/mock-state/streamly`, {
+        window.fetch("/mock-state/streamly", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ state }),
@@ -99,44 +78,31 @@
     }
   }
 
-  async function hydrateRemoteState({ isInitial = false } = {}) {
-    if (!isInitial && Date.now() - lastLocalMutationAt < 1000) {
-      return;
-    }
+  async function hydrateRemoteState() {
     try {
-      const res = await window.fetch(`${API_BASE}/mock-state/streamly`, { cache: "no-store" });
+      const res = await window.fetch("/mock-state/streamly", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data || !data.state) return;
       const remote = data.state;
-      const nextState =
-        remote.status === "Cancelled"
-          ? {
-              status: "Cancelled",
-              cancelledAt: remote.cancelledAt || null,
-              confirmationId: remote.confirmationId || null,
-            }
-          : { ...DEFAULT_STATE };
-
-      const changed =
-        nextState.status !== state.status ||
-        nextState.confirmationId !== state.confirmationId;
-
-      if (changed || isInitial) {
-        saveState(nextState, { syncRemote: false });
-        renderSubscriptionState();
-        if (isInitial) {
-          showView(parseHashView(), false);
-        } else if (nextState.status === "Cancelled" && currentView === "cancel") {
-          showView("confirm", false);
-        }
+      if (remote.status === "Cancelled") {
+        saveState(
+          {
+            status: "Cancelled",
+            cancelledAt: remote.cancelledAt || null,
+            confirmationId: remote.confirmationId || null,
+          },
+          { syncRemote: false }
+        );
+      } else {
+        saveState({ ...DEFAULT_STATE }, { syncRemote: false });
       }
+      renderSubscriptionState();
+      showView(parseHashView(), false);
     } catch (_err) {
       // Fallback silently to localStorage when backend is unavailable
     } finally {
-      if (isInitial) {
-        window.__VETO_HYDRATED__ = true;
-      }
+      window.__VETO_HYDRATED__ = true;
     }
   }
 
@@ -458,10 +424,9 @@
     const resetDemoBtn = document.getElementById("reset-demo-btn");
     if (resetDemoBtn) {
       resetDemoBtn.addEventListener("click", () => {
-        lastLocalMutationAt = Date.now();
         saveState({ ...DEFAULT_STATE }, { syncRemote: false });
         try {
-          window.fetch(`${API_BASE}/mock-state/streamly/reset`, {
+          window.fetch("/mock-state/streamly/reset", {
             method: "POST",
             keepalive: true,
           }).catch(() => {});
@@ -487,18 +452,6 @@
     bindEvents();
     renderSubscriptionState();
     showView(parseHashView(), false);
-    hydrateRemoteState({ isInitial: true });
-
-    window.addEventListener("focus", () => hydrateRemoteState());
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        hydrateRemoteState();
-      }
-    });
-    window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        hydrateRemoteState();
-      }
-    }, 1500);
+    hydrateRemoteState();
   });
 })();

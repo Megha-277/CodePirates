@@ -74,7 +74,6 @@ class PageElement:
     visible:      bool           = True
     candidate_id: str            = ""
     scan_id:      str            = ""
-    context_snippet: str         = ""
 
 
 @dataclass
@@ -353,9 +352,9 @@ def _normalise(text: str) -> str:
 
 
 def _contains_any(haystack: str, needles: list[str]) -> bool:
-    """Return True if any normalised needle appears as a substring of haystack."""
+    """Return True if any needle appears as a substring of haystack."""
     for needle in needles:
-        if _normalise(needle) in haystack:
+        if needle in haystack:
             return True
     return False
 
@@ -553,7 +552,7 @@ def _infer_kind(element: PageElement, goal: str) -> str:
 
     # Dark pattern specifics — assign descriptive kinds the Advocate can block
     if _matches([
-        "accept all", "allow all", "i agree", "agree to all", "accept tracking", "enable tracking",
+        "accept all", "allow all", "agree", "accept tracking", "enable tracking",
         "allow tracking", "allow cookies", "accept cookies",
         "allow personalisation", "allow personalization",
         "enable personalisation", "enable personalization",
@@ -592,16 +591,13 @@ def _infer_kind(element: PageElement, goal: str) -> str:
     if _name_matches(_NAME_CANCEL_SIGNALS):
         return "submit_cancellation"
 
-    if element.kind == "input" and element.name == "submit":
+    if element.kind in ("button", "input") and element.kind == "input" and element.name == "submit":
         return "submit_form"
 
     if element.kind == "button" and _matches(_HIGH_RISK_KEYWORDS):
         return "submit_form"
 
     if element.kind == "button" and _matches(_COMMIT_KEYWORDS):
-        return "submit_form"
-
-    if element.kind == "button" and _matches(["search"]) and "search" in _normalise(goal):
         return "submit_form"
 
     # name attribute tracking-rejection signal
@@ -664,34 +660,11 @@ def _infer_risk(kind: str, element_text: str) -> RiskLevel:
 # Public interface
 # ---------------------------------------------------------------------------
 
-def _resolve_task_input(elem: PageElement, task_inputs: Optional[dict[str, str]]) -> Optional[str]:
-    """Match a form element to a user-provided task_inputs dictionary."""
-    if not task_inputs:
-        return None
-    name_norm = _normalise(elem.name)
-    text_norm = _normalise(elem.text)
-
-    for key, val in task_inputs.items():
-        if val is None or not str(val).strip():
-            continue
-        key_norm = _normalise(key)
-        if key_norm and (key_norm == name_norm or key_norm in text_norm):
-            return str(val)
-
-    # Common search-box aliases when task_inputs supplies search_query
-    search_val = task_inputs.get("search_query") or task_inputs.get("query")
-    if search_val and str(search_val).strip():
-        if name_norm in ("search", "q", "query", "wpsearch") or "search" in text_norm:
-            return str(search_val)
-    return None
-
-
 def propose(
     goal: str,
     elements: list[PageElement],
     page_url: str = "",
     context_text: str = "",
-    task_inputs: Optional[dict[str, str]] = None,
 ) -> list[ActionProposal]:
     """
     Given the user's goal and a list of visible page elements, return a
@@ -755,8 +728,6 @@ def propose(
         kind   = _infer_kind(elem, goal)
         risk   = _infer_risk(kind, elem.text)
         reason = _build_reason(kind, elem, goal)
-        fill_value = _resolve_task_input(elem, task_inputs) if kind == "fill_field" else None
-        final_score = score + (1.2 if fill_value is not None else 0.0)
 
         proposals.append(ActionProposal(
             kind=kind,
@@ -764,10 +735,9 @@ def propose(
             selector=elem.selector,
             reason=reason,
             risk=risk,
-            value=fill_value,
             candidate_id=elem.candidate_id,
             scan_id=elem.scan_id,
-            score=final_score,
+            score=score,
         ))
 
     # Sort: highest relevance first

@@ -1,8 +1,7 @@
 """
 executor.py — VETO Member 2
 
-Performs approved browser actions through Playwright (both sync `execute()`
-and async `execute_async()` APIs).
+Performs approved browser actions through Playwright (sync API).
 
 Pipeline position
 -----------------
@@ -39,8 +38,9 @@ retry automatically, surface it to the user.
 
 Chromium launch (not in this file)
 ------------------------------------
-Member 3 owns browser/page lifecycle in `main.py` (auto-detecting bundled
-Chromium or installed Chrome/Edge channels and honoring `VETO_HEADLESS`).
+Member 3 owns browser/page lifecycle. The only requirement from this file:
+launch Chromium with headless=True and args=["--no-sandbox",
+"--disable-setuid-sandbox"] so it runs correctly inside a container.
 """
 
 from __future__ import annotations
@@ -195,51 +195,6 @@ def _lookup_candidate(scan_id: str, candidate_id: str) -> PageElement:
 # Re-validation helpers
 # ---------------------------------------------------------------------------
 
-_ACCESSIBLE_NAME_JS = r"""
-el => {
-  const collapse = (s) => (s || "").replace(/\s+/g, " ").trim();
-  const ariaLabel = collapse(el.getAttribute && el.getAttribute("aria-label"));
-  if (ariaLabel) return { name: ariaLabel };
-  const labelledBy = collapse(el.getAttribute && el.getAttribute("aria-labelledby"));
-  if (labelledBy) {
-    const parts = [];
-    for (const id of labelledBy.split(" ")) {
-      const ref = document.getElementById(id);
-      if (ref) {
-        const t = collapse(ref.innerText || ref.textContent);
-        if (t) parts.push(t);
-      }
-    }
-    if (parts.length) return { name: collapse(parts.join(" ")) };
-  }
-  const tag = (el.tagName || "").toLowerCase();
-  if (tag === "button" || tag === "a") {
-    return { name: collapse(el.innerText || el.textContent || (el.getAttribute && el.getAttribute("title"))) };
-  }
-  if (el.labels && el.labels.length > 0) {
-    const parts = [];
-    for (const lbl of el.labels) {
-      const t = collapse(lbl.innerText || lbl.textContent);
-      if (t) parts.push(t);
-    }
-    if (parts.length) return { name: collapse(parts.join(" ")) };
-  }
-  if (el.closest) {
-    const parentLabel = el.closest("label");
-    if (parentLabel) {
-      const t = collapse(parentLabel.innerText || parentLabel.textContent);
-      if (t) return { name: t };
-    }
-  }
-  if (tag === "input" || tag === "textarea") {
-    const ph = collapse(el.getAttribute && el.getAttribute("placeholder"));
-    if (ph) return { name: ph };
-  }
-  return { name: collapse(el.getAttribute && el.getAttribute("title")) };
-}
-"""
-
-
 def _validate_candidate(proposal, page) -> None:
     """
     Confirm the live page element still matches the registered candidate.
@@ -281,20 +236,12 @@ def _validate_candidate(proposal, page) -> None:
             f"Element {sel!r} is disabled."
         )
 
-    registered_text = " ".join(registered.text.split()).lower()
+    registered_text = registered.text.strip().lower()
     if registered_text:
-        if registered.kind in ("select", "input", "textarea", "checkbox"):
-            try:
-                raw_live = locator.evaluate(_ACCESSIBLE_NAME_JS)
-                name_val = raw_live.get("name") if isinstance(raw_live, dict) else None
-                live_text = " ".join(name_val.split()).lower() if isinstance(name_val, str) else ""
-            except Exception:
-                live_text = ""
-        else:
-            try:
-                live_text = " ".join((locator.inner_text() or "").split()).lower()
-            except Exception:
-                live_text = ""
+        try:
+            live_text = (locator.inner_text() or "").strip().lower()
+        except Exception:
+            live_text = ""
         if live_text and live_text != registered_text:
             raise StaleElementError(
                 f"Element {sel!r} accessible name changed: "
@@ -605,18 +552,10 @@ async def _validate_candidate_async(proposal, page) -> None:
 
     registered_text = " ".join(registered.text.split()).lower()
     if registered_text:
-        if registered.kind in ("select", "input", "textarea", "checkbox"):
-            try:
-                raw_live = await locator.evaluate(_ACCESSIBLE_NAME_JS)
-                name_val = raw_live.get("name") if isinstance(raw_live, dict) else None
-                live_text = " ".join(name_val.split()).lower() if isinstance(name_val, str) else ""
-            except Exception:
-                live_text = ""
-        else:
-            try:
-                live_text = " ".join((await locator.inner_text() or "").split()).lower()
-            except Exception:
-                live_text = ""
+        try:
+            live_text = " ".join((await locator.inner_text() or "").split()).lower()
+        except Exception:
+            live_text = ""
         if live_text and live_text != registered_text:
             raise StaleElementError(
                 f"Element {sel!r} accessible name changed: "
@@ -643,26 +582,6 @@ async def _validate_candidate_async(proposal, page) -> None:
             f"Element {sel!r} tag is <{tag}> but registered kind is "
             f"{registered_kind!r}. The element identity has changed."
         )
-
-
-async def _validate_live_only_async(sel: str, page) -> None:
-    """
-    Async equivalent of _validate_live_only() for legacy proposals without
-    scanner-generated IDs. Checks selector uniqueness, visibility, and enabled
-    state. Raises StaleElementError on any failure.
-    """
-    if not sel or not sel.strip():
-        raise StaleElementError(f"Selector {sel!r} is empty or blank.")
-    locator = page.locator(sel)
-    count = await locator.count()
-    if count == 0:
-        raise StaleElementError(f"Selector {sel!r} matched 0 elements.")
-    if count > 1:
-        raise StaleElementError(f"Selector {sel!r} matched {count} elements.")
-    if not await locator.is_visible():
-        raise StaleElementError(f"Element {sel!r} is not visible.")
-    if not await locator.is_enabled():
-        raise StaleElementError(f"Element {sel!r} is disabled.")
 
 
 async def _capture_snapshot_async(
@@ -752,19 +671,35 @@ async def execute_async(decision: AdvocateDecision, page=None) -> ExecutionResul
     # Candidate re-validation for scanner-originated proposals (hard stop on mismatch)
     if proposal.candidate_id and proposal.scan_id:
         await _validate_candidate_async(proposal, page)
-    else:
-        await _validate_live_only_async(sel, page)
 
     try:
         locator = page.locator(sel)
 
+        # For legacy proposals without scanner IDs, verify presence and uniqueness
+        if not (proposal.candidate_id and proposal.scan_id):
+            match_count = await locator.count()
+            if match_count == 0:
+                return ExecutionResult(
+                    success=False,
+                    message=(
+                        f"Element not found for '{kind}' on '{target}' "
+                        f"(selector: '{sel}')."
+                    ),
+                    snapshot=await _capture_snapshot_async(page, proposal),
+                )
+            if match_count > 1:
+                return ExecutionResult(
+                    success=False,
+                    message=(
+                        f"Ambiguous selector '{sel}' matched {match_count} elements "
+                        f"for '{kind}' on '{target}'. Refusing to act."
+                    ),
+                    snapshot=await _capture_snapshot_async(page, proposal),
+                )
+
         if kind in ("click", "navigate", "submit_form", "submit_cancellation"):
             # navigate: click the link — never invent a destination URL.
             await locator.click(timeout=DEFAULT_TIMEOUT_MS)
-            try:
-                await page.wait_for_load_state("domcontentloaded", timeout=3000)
-            except Exception:
-                pass
             messages = {
                 "click": f"Clicked '{target}'.",
                 "navigate": f"Navigated via '{target}'.",

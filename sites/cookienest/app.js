@@ -3,23 +3,6 @@
 
   const STORAGE_KEY = "cookienest_cookie_consent";
 
-  function resolveApiBase() {
-    try {
-      const param = new URLSearchParams(window.location.search).get("api");
-      const raw = (param || window.VETO_API_BASE_URL || "").trim();
-      if (!raw) return "";
-      const parsed = new URL(raw);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        return parsed.origin;
-      }
-    } catch (_err) {
-      // ignore invalid URL override
-    }
-    return "";
-  }
-
-  const API_BASE = resolveApiBase();
-
   // Optional categories are pre-selected by default to demonstrate dark-pattern consent.
   const PRE_SELECTED_DEFAULTS = {
     necessary: true,
@@ -29,8 +12,6 @@
   };
 
   let toastTimeoutId = null;
-
-  let lastLocalMutationAt = 0;
 
   function loadConsent() {
     try {
@@ -57,9 +38,6 @@
   }
 
   function saveConsent(decision, categories, { syncRemote = true } = {}) {
-    if (syncRemote) {
-      lastLocalMutationAt = Date.now();
-    }
     const record = {
       saved: true,
       decision,
@@ -78,7 +56,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch(`${API_BASE}/mock-state/cookienest`, {
+        window.fetch("/mock-state/cookienest", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ state: record }),
@@ -92,9 +70,6 @@
   }
 
   function clearConsent({ syncRemote = true } = {}) {
-    if (syncRemote) {
-      lastLocalMutationAt = Date.now();
-    }
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch (_err) {
@@ -102,7 +77,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch(`${API_BASE}/mock-state/cookienest/reset`, {
+        window.fetch("/mock-state/cookienest/reset", {
           method: "POST",
           keepalive: true,
         }).catch(() => {});
@@ -112,38 +87,27 @@
     }
   }
 
-  async function hydrateRemoteConsent({ isInitial = false } = {}) {
-    if (!isInitial && Date.now() - lastLocalMutationAt < 1000) {
-      return;
-    }
+  async function hydrateRemoteConsent() {
     try {
-      const res = await window.fetch(`${API_BASE}/mock-state/cookienest`, { cache: "no-store" });
+      const res = await window.fetch("/mock-state/cookienest", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data) return;
-      const current = loadConsent();
-      const currentJson = JSON.stringify(current || null);
       if (data.state && typeof data.state === "object" && data.state.categories) {
-        if (JSON.stringify(data.state) !== currentJson || isInitial) {
-          try {
-            window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data.state));
-          } catch (_err) {
-            // Ignore storage errors
-          }
-          renderUI(loadConsent());
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data.state));
+        } catch (_err) {
+          // Ignore storage errors
         }
+        renderUI(loadConsent());
       } else if (data.state === null) {
-        if (current !== null || isInitial) {
-          clearConsent({ syncRemote: false });
-          renderUI(null);
-        }
+        clearConsent({ syncRemote: false });
+        renderUI(null);
       }
     } catch (_err) {
       // Fallback silently to localStorage when backend is unavailable
     } finally {
-      if (isInitial) {
-        window.__VETO_HYDRATED__ = true;
-      }
+      window.__VETO_HYDRATED__ = true;
     }
   }
 
@@ -367,18 +331,6 @@
   document.addEventListener("DOMContentLoaded", () => {
     bindEvents();
     renderUI(loadConsent());
-    hydrateRemoteConsent({ isInitial: true });
-
-    window.addEventListener("focus", () => hydrateRemoteConsent());
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        hydrateRemoteConsent();
-      }
-    });
-    window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        hydrateRemoteConsent();
-      }
-    }, 1500);
+    hydrateRemoteConsent();
   });
 })();

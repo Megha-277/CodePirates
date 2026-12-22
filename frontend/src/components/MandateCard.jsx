@@ -1,5 +1,4 @@
 import React from 'react';
-import { getMockSiteUrl } from '../api';
 
 const ACTION_LABELS = {
   click: 'Click buttons & links',
@@ -98,9 +97,8 @@ export default function MandateCard({
   onStartSession,
   onResetSession,
 }) {
+  const activeWorkflow = workflows.find((w) => w.site === selectedSite) || workflows[0] || null;
   const isLockedView = Boolean(showSessionView && sessionData?.session);
-  const effectiveSite = isLockedView ? sessionData.session.site : selectedSite;
-  const activeWorkflow = workflows.find((w) => w.site === effectiveSite) || workflows[0] || null;
   const activeMandate = isLockedView
     ? sessionData.session.mandate
     : draftMandate || activeWorkflow?.default_mandate || null;
@@ -238,7 +236,7 @@ export default function MandateCard({
                       </span>
                       <div className="flex items-center gap-2.5 shrink-0">
                         <a
-                          href={getMockSiteUrl(wf.site)}
+                          href={`/sites/${wf.site}/index.html`}
                           target="_blank"
                           rel="noreferrer"
                           className="text-limeaccent hover:underline font-medium"

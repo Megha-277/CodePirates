@@ -41,7 +41,6 @@ from pydantic import BaseModel, Field, field_validator
 from advocate import AdvocateDecision, Verdict, _UNCONDITIONALLY_FORBIDDEN, check, check_all
 import db
 from detector import _SCAN_SCRIPT, _build_element, detect_dark_patterns
-import dom_discovery
 import executor
 from llm_navigator import propose_with_llm
 from mandate import (
@@ -50,7 +49,6 @@ from mandate import (
     create_mandate,
     flyclaim_enquiry_mandate,
     streamly_cancellation_mandate,
-    wikipedia_research_mandate,
 )
 from navigator import ActionProposal, PageElement, RiskLevel
 import recorder
@@ -73,31 +71,10 @@ _ALLOWED_SITES: dict[str, Path] = {
     "cookienest": (_SITES_DIR / "cookienest").resolve(),
     "flyclaim":  (_SITES_DIR / "flyclaim").resolve(),
 }
-_REAL_SITES: dict[str, dict[str, Any]] = {
-    "wikipedia": {
-        "start_url": "https://en.wikipedia.org/wiki/Special:Search",
-        "allowed_hosts": frozenset({"en.wikipedia.org", "upload.wikimedia.org"}),
-        "default_inputs": {"search_query": "Playwright (software)"},
-    },
-}
-_ALL_SUPPORTED_SITES: frozenset[str] = frozenset(_ALLOWED_SITES) | frozenset(_REAL_SITES)
-_session_task_inputs: dict[str, dict[str, str]] = {}
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\.png$")
-_MAX_PIPELINE_STEPS = 16
-_MAX_MOCK_STATE_BODY_BYTES = 1_048_576  # 1 MiB safety limit
-
-_DEFAULT_FLYCLAIM_FORM_DATA: dict[str, str] = {
-    "flight_number": "BA456",
-    "airline": "british_airways",
-    "travel_date": "2026-12-01",
-    "departure_airport": "BLR",
-    "arrival_airport": "LHR",
-    "passenger_name": "Priya Nair",
-    "passenger_email": "priya@example.com",
-    "additional_info": "Flight delayed over 4 hours.",
-}
+_MAX_PIPELINE_STEPS = 12
 
 logger = logging.getLogger("veto.backend")
 
@@ -177,18 +154,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(200, {"site": parts[0], "state": state})
             return
         if len(parts) == 1 and parts[0] in _ALLOWED_SITES:
-            raw_length = self.headers.get("Content-Length", "0") or "0"
-            try:
-                length = int(raw_length)
-            except ValueError:
-                self._send_json(400, {"detail": "Invalid Content-Length header."})
-                return
-            if length < 0:
-                self._send_json(400, {"detail": "Invalid Content-Length header."})
-                return
-            if length > _MAX_MOCK_STATE_BODY_BYTES:
-                self._send_json(413, {"detail": "Request body too large."})
-                return
+            length = int(self.headers.get("Content-Length", "0") or 0)
             body_raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 body = json.loads(body_raw.decode("utf-8"))
@@ -310,45 +276,31 @@ async def _extract_context_text(page: Page) -> str:
 
 async def _extract_non_interactive_urgency_findings(page: Page) -> list[dict[str, Any]]:
     """
-    Inspect visible non-interactive urgency/countdown banner elements across
-    pages (such as countdown strips or alert banners) outside interactive
-    element scanning.
+    Inspect visible urgency banner elements (e.g. countdown strips) that are
+    non-interactive DOM nodes and therefore outside interactive-element scanning.
     """
     try:
         raw = await page.evaluate(
             """() => {
                 const out = [];
-                const seen = new Set();
-                const candidates = document.querySelectorAll(
-                    '#urgency-banner, .urgency-banner, .urgency-strip, .countdown-banner, [role="alert"], [data-urgency]'
-                );
-                for (const el of candidates) {
-                    if (seen.has(el)) continue;
-                    seen.add(el);
-                    if (el.hidden || el.closest('[hidden]')) continue;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden') continue;
-                    const rect = el.getBoundingClientRect();
-                    if (rect.width <= 0 || rect.height <= 0) continue;
-                    const copy = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-                    if (!copy) continue;
-                    const timerEl = el.querySelector('#countdown-timer, .countdown-timer, [data-countdown]');
-                    const timerText = timerEl ? (timerEl.textContent || '').trim() : '';
-                    const timeMatch = copy.match(/\\b\\d{1,2}:\\d{2}\\b/);
-                    const phraseMatch = copy.match(/last chance|limited time|offer expires|hurry|time is running out/i);
-                    if (timeMatch || phraseMatch) {
-                        const selector = el.id
-                            ? `#${el.id}`
-                            : (el.classList.length ? `.${el.classList[0]}` : el.tagName.toLowerCase());
-                        out.push({
-                            pattern_type: 'fake_urgency',
-                            severity: 'medium',
-                            selector,
-                            element_kind: 'banner',
-                            element_text: copy.slice(0, 180),
-                            explanation: 'Displays a manipulative countdown timer and urgency banner to rush the decision.',
-                            matched_phrase: timerText || (timeMatch ? timeMatch[0] : phraseMatch[0].toLowerCase()),
-                        });
+                const banner = document.getElementById('urgency-banner');
+                if (banner && !banner.hidden && !banner.closest('[hidden]')) {
+                    const rect = banner.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) {
+                        const timerEl = document.getElementById('countdown-timer');
+                        const timerText = timerEl ? (timerEl.textContent || '').trim() : '';
+                        const copy = (banner.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (/\\b\\d{1,2}:\\d{2}\\b/.test(copy) || /last chance|limited time|offer expires/i.test(copy)) {
+                            out.push({
+                                pattern_type: 'fake_urgency',
+                                severity: 'medium',
+                                selector: '#urgency-banner',
+                                element_kind: 'banner',
+                                element_text: copy.slice(0, 180),
+                                explanation: 'Displays a manipulative countdown timer and urgency banner to rush the decision.',
+                                matched_phrase: timerText || 'limited time',
+                            });
+                        }
                     }
                 }
                 return out;
@@ -381,7 +333,7 @@ async def _page_state_key(page: Page) -> str:
     try:
         state = await page.evaluate(
             """() => {
-                const views = Array.from(document.querySelectorAll('.view, #form-step, #review-step, #confirmation-step'))
+                const views = Array.from(document.querySelectorAll('.view'))
                     .filter(v => !v.hidden)
                     .map(v => v.id);
                 const panel = document.getElementById('cookie-settings-backdrop');
@@ -404,17 +356,10 @@ async def _page_state_key(page: Page) -> str:
 # ---------------------------------------------------------------------------
 
 class ManagedBrowserSession:
-    def __init__(
-        self,
-        context: BrowserContext,
-        page: Page,
-        site: str,
-        task_inputs: Optional[dict[str, str]] = None,
-    ) -> None:
+    def __init__(self, context: BrowserContext, page: Page, site: str) -> None:
         self.context = context
         self.page = page
         self.site = site
-        self.task_inputs: dict[str, str] = dict(task_inputs or {})
         self.lock = asyncio.Lock()
         self.recorded_block_keys: set[tuple[str, str]] = set()
         self.recorded_detection_keys: set[tuple[str, str, str]] = set()
@@ -584,70 +529,33 @@ class BrowserSessionManager:
                     raise last_exc or RuntimeError("Could not launch any Chromium browser.")
             return self._browser
 
-    async def get_or_create(
-        self,
-        session_id: str,
-        site: str,
-        task_inputs: Optional[dict[str, str]] = None,
-    ) -> ManagedBrowserSession:
+    async def get_or_create(self, session_id: str, site: str) -> ManagedBrowserSession:
         existing = self._sessions.get(session_id)
         if existing is not None:
-            if task_inputs:
-                existing.task_inputs.update(task_inputs)
             return existing
 
         browser = await self._ensure_browser()
         context = await browser.new_context(viewport={"width": 1280, "height": 840})
         page = await context.new_page()
 
-        resolved_inputs: dict[str, str] = {}
-        if site in _REAL_SITES:
-            cfg = _REAL_SITES[site]
-            target_url = cfg["start_url"]
-            allowed_hosts = cfg["allowed_hosts"]
-            resolved_inputs.update(cfg.get("default_inputs") or {})
-            if task_inputs:
-                resolved_inputs.update({k: v for k, v in task_inputs.items() if v})
+        # Restrict browser navigation strictly to the local mock-site server.
+        target_url = mock_server.site_url(site)
 
-            async def _real_route_guard(route: Any) -> None:
-                req_url = route.request.url
-                host = (urlparse(req_url).hostname or "").lower()
-                if (
-                    host in allowed_hosts
-                    or req_url.startswith("data:")
-                    or req_url == "about:blank"
-                ):
-                    await route.continue_()
-                else:
-                    await route.abort()
+        async def _route_guard(route: Any) -> None:
+            req_url = route.request.url
+            if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
+                await route.continue_()
+            else:
+                await route.abort()
 
-            await page.route("**/*", _real_route_guard)
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
-            await dom_discovery.wait_for_dom_settle_async(page, timeout_ms=3000)
-        else:
-            # Restrict browser navigation strictly to the local mock-site server.
-            target_url = mock_server.site_url(site)
+        await page.route("**/*", _route_guard)
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+        try:
+            await page.wait_for_function("() => window.__VETO_HYDRATED__ === true", timeout=2000)
+        except Exception:
+            pass
 
-            async def _route_guard(route: Any) -> None:
-                req_url = route.request.url
-                if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
-                    await route.continue_()
-                else:
-                    await route.abort()
-
-            await page.route("**/*", _route_guard)
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
-            try:
-                await page.wait_for_function("() => window.__VETO_HYDRATED__ === true", timeout=2000)
-            except Exception:
-                pass
-
-        managed = ManagedBrowserSession(
-            context=context,
-            page=page,
-            site=site,
-            task_inputs=resolved_inputs,
-        )
+        managed = ManagedBrowserSession(context=context, page=page, site=site)
         self._sessions[session_id] = managed
         return managed
 
@@ -721,47 +629,7 @@ def _default_mandate_for_site(site: str) -> Mandate:
         return cookienest_reject_mandate()
     if site == "flyclaim":
         return flyclaim_enquiry_mandate()
-    if site == "wikipedia":
-        return wikipedia_research_mandate()
     raise ValueError(f"Unsupported site '{site}'.")
-
-
-_MOCK_STORAGE_KEYS: dict[str, str] = {
-    "streamly": "streamly_subscription_state",
-    "cookienest": "cookienest_cookie_consent",
-    "flyclaim": "flyclaim_enquiry_state",
-}
-
-
-async def _sync_verified_mock_state(site: str, page: Page) -> None:
-    """Persist the live mock-site localStorage state synchronously after verification."""
-    storage_key = _MOCK_STORAGE_KEYS.get(site)
-    if not storage_key or page is None:
-        return
-    try:
-        raw = await page.evaluate(
-            "(k) => window.localStorage.getItem(k)",
-            storage_key,
-        )
-        if raw:
-            db.set_mock_site_state(site, json.loads(raw))
-    except Exception:
-        logger.debug("Could not sync mock state from page for %s", site, exc_info=True)
-
-
-def _real_site_expected_outcome(
-    site: str,
-    task_inputs: Optional[dict[str, str]] = None,
-) -> Optional[dict[str, Any]]:
-    if site != "wikipedia":
-        return None
-    query = str((task_inputs or {}).get("search_query") or "Playwright (software)").strip()
-    topic_stem = query.split("(")[0].strip() or query
-    return {
-        "url_contains": "wikipedia.org",
-        "title_contains": topic_stem,
-        "heading_contains": topic_stem,
-    }
 
 
 def _record_decision(
@@ -796,15 +664,9 @@ async def _scan_and_record_detections(
     session_id: str,
     managed: ManagedBrowserSession,
     mandate: Mandate,
-) -> tuple[list[PageElement], str]:
+) -> list[PageElement]:
     page = managed.page
-    if managed.site in _REAL_SITES:
-        snapshot = await dom_discovery.discover_page_async(page, goal=mandate.goal)
-        elements = snapshot.elements
-        discovered_context = snapshot.context_text
-    else:
-        elements = await scan_page_async(page)
-        discovered_context = ""
+    elements = await scan_page_async(page)
     if managed.active_scan_id:
         executor.clear_scan(managed.active_scan_id)
     executor.register_scan(elements)
@@ -900,7 +762,7 @@ async def _scan_and_record_detections(
                         extra_details={"page_url": page_url, "source": "safety_scan"},
                     )
 
-    return elements, discovered_context
+    return elements
 
 
 def _select_next_decision(
@@ -943,19 +805,6 @@ def _select_next_decision(
         if unchecks:
             return unchecks[0]
 
-    # For FlyClaim, complete form fields before reviewing, and pause on Submit.
-    if site == "flyclaim":
-        fill_candidates = [d for d in candidates if d.proposal.kind == "fill_field"]
-        if fill_candidates:
-            return fill_candidates[0]
-        for d in candidates:
-            if "review enquiry" in d.proposal.target.lower():
-                return d
-        for d in candidates:
-            if d.proposal.kind == "submit_form" or "submit enquiry" in d.proposal.target.lower():
-                return d
-        return None
-
     # Follow Navigator's relevance ordering (same contract as advocate.first_actionable):
     # pick the highest-scoring ALLOW or REQUEST_APPROVAL decision without skipping
     # a top-ranked REQUEST_APPROVAL step to click a lower-ranked nav link.
@@ -978,8 +827,8 @@ async def _run_pipeline_until_pause_or_done(
 
     for step in range(1, _MAX_PIPELINE_STEPS + 1):
         state_key = await _page_state_key(page)
-        elements, discovered_context = await _scan_and_record_detections(session_id, managed, mandate)
-        context_text = discovered_context or await _extract_context_text(page)
+        elements = await _scan_and_record_detections(session_id, managed, mandate)
+        context_text = await _extract_context_text(page)
         page_url = page.url or ""
 
         proposals = propose_with_llm(
@@ -987,34 +836,7 @@ async def _run_pipeline_until_pause_or_done(
             elements,
             page_url=page_url,
             context_text=context_text,
-            task_inputs=managed.task_inputs,
         )
-        if managed.site == "flyclaim":
-            existing_selectors = {p.selector for p in proposals}
-            for el in elements:
-                if (
-                    el.kind in ("input", "textarea", "select")
-                    and el.name in _DEFAULT_FLYCLAIM_FORM_DATA
-                    and el.selector not in existing_selectors
-                ):
-                    proposals.append(
-                        ActionProposal(
-                            kind="fill_field",
-                            target=el.text or el.name or el.selector,
-                            selector=el.selector,
-                            reason=f"Populate required enquiry field '{el.name}'.",
-                            risk=RiskLevel.MEDIUM,
-                            value=_DEFAULT_FLYCLAIM_FORM_DATA[el.name],
-                            candidate_id=el.candidate_id,
-                            scan_id=el.scan_id,
-                            score=1.2,
-                        )
-                    )
-                elif el.selector in existing_selectors and el.name in _DEFAULT_FLYCLAIM_FORM_DATA:
-                    for p in proposals:
-                        if p.selector == el.selector and p.kind == "fill_field" and p.value is None:
-                            p.value = _DEFAULT_FLYCLAIM_FORM_DATA[el.name]
-            proposals.sort(key=lambda p: p.score, reverse=True)
         decisions = check_all(proposals, mandate)
 
         # Record any BLOCK decisions produced directly by Advocate on proposals
@@ -1054,13 +876,7 @@ async def _run_pipeline_until_pause_or_done(
                 message="No further actionable steps remained before goal completion.",
                 snapshot={"url": page_url},
             )
-            vr = await verifier.verify_async(
-                exec_stub,
-                dummy_prop,
-                page,
-                site_hint=managed.site,
-                expected_outcome=_real_site_expected_outcome(managed.site, managed.task_inputs),
-            )
+            vr = await verifier.verify_async(exec_stub, dummy_prop, page, site_hint=managed.site)
             vr_dict = verifier.serialize_verification(vr)
             db.update_session(
                 session_id,
@@ -1124,37 +940,8 @@ async def _run_pipeline_until_pause_or_done(
             event_type="decision",
             extra_details={"page_url": page_url, "step": step},
         )
-        try:
-            exec_result = await executor.execute_async(next_decision, page)
-        except executor.StaleElementError as exc:
-            logger.warning(
-                "Stale element halted session %s at step %d: %s",
-                session_id,
-                step,
-                exc,
-            )
-            _record_decision(
-                session_id,
-                AdvocateDecision(
-                    verdict=Verdict.BLOCK,
-                    rule="stale_element",
-                    reason=f"Execution halted safely because the page changed: {exc}",
-                    proposal=next_decision.proposal,
-                ),
-                event_type="decision",
-                extra_details={"page_url": page_url, "step": step, "source": "executor_guard"},
-            )
-            db.update_session(
-                session_id,
-                status="halted",
-                browser_status="idle",
-                current_url=page.url or page_url,
-            )
-            return
-        if managed.site in _REAL_SITES:
-            await dom_discovery.wait_for_dom_settle_async(page, timeout_ms=3000)
-        else:
-            await page.wait_for_timeout(120)
+        exec_result = await executor.execute_async(next_decision, page)
+        await page.wait_for_timeout(120)
         screenshot = await recorder.capture_screenshot_async(
             session_id, f"step{step}_{next_decision.proposal.kind}", page
         )
@@ -1187,8 +974,6 @@ async def _run_pipeline_until_pause_or_done(
                 exec_result, next_decision.proposal, page, site_hint=managed.site
             )
             vr_dict = verifier.serialize_verification(vr)
-            if vr.success and managed.site in _MOCK_STORAGE_KEYS:
-                await _sync_verified_mock_state(managed.site, page)
             recorder.record_event(
                 {
                     "session_id": session_id,
@@ -1296,15 +1081,13 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-Session-Token"],
 )
 
-# Simple sliding-window rate limiter per client IP (with stale-bucket pruning)
+# Simple sliding-window rate limiter per client IP
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 _rate_lock = threading.Lock()
-_last_rate_prune = 0.0
 
 
 @app.middleware("http")
 async def security_and_rate_limit_middleware(request: Request, call_next):
-    global _last_rate_prune
     path = request.url.path
     if path != "/health" and not path.startswith("/sites/") and not path.startswith("/mock-state/"):
         client_ip = request.client.host if request.client else "unknown"
@@ -1312,11 +1095,6 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
         now = time.monotonic()
         cutoff = now - 60.0
         with _rate_lock:
-            if now - _last_rate_prune >= 60.0:
-                stale_ips = [ip for ip, b in _rate_buckets.items() if not b or b[-1] < cutoff]
-                for ip in stale_ips:
-                    del _rate_buckets[ip]
-                _last_rate_prune = now
             bucket = _rate_buckets[client_ip]
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
@@ -1366,10 +1144,9 @@ class MandatePayload(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
-    site: Literal["streamly", "cookienest", "flyclaim", "wikipedia"] = "streamly"
+    site: Literal["streamly", "cookienest", "flyclaim"] = "streamly"
     mode: Literal["granular", "direct"] = "granular"
     mandate: Optional[MandatePayload] = None
-    task_inputs: Optional[dict[str, str]] = None
 
 
 _MANDATORY_FORBIDDEN_ACTIONS: frozenset[str] = _UNCONDITIONALLY_FORBIDDEN | frozenset({"purchase"})
@@ -1489,28 +1266,13 @@ def list_workflows() -> dict[str, Any]:
                 "site": "flyclaim",
                 "name": "FlyClaim Compensation Enquiry",
                 "description": (
-                    "Fills the clean multi-step flight compensation enquiry form "
-                    "(flight number, airline, travel date, route, passenger details), "
-                    "advances to review, pauses for explicit approval before submission, "
-                    "and verifies the confirmation state in DOM and localStorage."
+                    "Fills the flight compensation enquiry form (flight number, airline, "
+                    "travel date, route, passenger details), blocks tracking acceptance, "
+                    "pauses for approval before final submission, and verifies the "
+                    "confirmation step and localStorage state."
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(flyclaim_enquiry_mandate()),
-                "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
-            },
-            {
-                "site": "wikipedia",
-                "name": "Wikipedia Live Search & Navigation",
-                "is_real_site": True,
-                "start_url": _REAL_SITES["wikipedia"]["start_url"],
-                "default_inputs": _REAL_SITES["wikipedia"]["default_inputs"],
-                "description": (
-                    "Opens live Wikipedia (en.wikipedia.org), dynamically discovers the "
-                    "search form and controls, fills the query, pauses for explicit "
-                    "approval before submitting, and verifies the resulting article/search DOM."
-                ),
-                "modes": ["default"],
-                "default_mandate": db.serialize_mandate(wikipedia_research_mandate()),
                 "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
             },
         ]
@@ -1535,10 +1297,6 @@ def create_session(payload: CreateSessionRequest) -> dict[str, Any]:
         site=payload.site,
         workflow_mode=workflow_mode,
     )
-    if payload.task_inputs:
-        _session_task_inputs[session_id] = {
-            str(k): str(v) for k, v in payload.task_inputs.items() if v is not None
-        }
 
     recorder.record_event(
         {
@@ -1578,16 +1336,12 @@ async def run_session(
         )
 
     site = session["site"]
-    if site not in _ALL_SUPPORTED_SITES:
+    if site not in _ALLOWED_SITES:
         raise HTTPException(status_code=400, detail=f"Site '{site}' is not permitted.")
 
     async def _run_on_browser() -> None:
         try:
-            managed = await browser_manager.get_or_create(
-                session_id,
-                site,
-                task_inputs=_session_task_inputs.get(session_id),
-            )
+            managed = await browser_manager.get_or_create(session_id, site)
         except Exception as exc:
             err_text = _format_exception(exc)
             logger.exception("Browser launch failed for session %s (%s)", session_id, err_text)
@@ -1663,6 +1417,10 @@ async def approve_decision(
             detail="Only REQUEST_APPROVAL decisions can be approved.",
         )
 
+    # Atomically claim the decision as approved
+    if not db.resolve_pending_decision(session_id, payload.decision_id, "approved"):
+        raise HTTPException(status_code=409, detail="Decision could not be claimed as approved.")
+
     # Never regenerate the proposal: reuse the exact stored ActionProposal
     approved_decision = AdvocateDecision(
         verdict=Verdict.ALLOW,
@@ -1674,34 +1432,32 @@ async def approve_decision(
         proposal=original_decision.proposal,
     )
 
+    recorder.record_event(
+        {
+            "session_id": session_id,
+            "event_type": "approval",
+            "action_kind": original_decision.proposal.kind,
+            "verdict": "APPROVED",
+            "details": {
+                "decision_id": payload.decision_id,
+                "original_rule": original_decision.rule,
+                "target": original_decision.proposal.target,
+                "selector": original_decision.proposal.selector,
+                "context": stored["context"],
+                "note": payload.reason or "",
+            },
+        }
+    )
+
     async def _approve_on_browser() -> None:
         managed = browser_manager.get(session_id)
         if managed is None:
+            db.update_decision_status(session_id, payload.decision_id, "failed")
+            db.update_session(session_id, status="error", browser_status="closed")
             raise HTTPException(
                 status_code=409,
                 detail="No active browser page exists for this session.",
             )
-
-        # Atomically claim the decision as approved only once a live page is confirmed
-        if not db.resolve_pending_decision(session_id, payload.decision_id, "approved"):
-            raise HTTPException(status_code=409, detail="Decision could not be claimed as approved.")
-
-        recorder.record_event(
-            {
-                "session_id": session_id,
-                "event_type": "approval",
-                "action_kind": original_decision.proposal.kind,
-                "verdict": "APPROVED",
-                "details": {
-                    "decision_id": payload.decision_id,
-                    "original_rule": original_decision.rule,
-                    "target": original_decision.proposal.target,
-                    "selector": original_decision.proposal.selector,
-                    "context": stored["context"],
-                    "note": payload.reason or "",
-                },
-            }
-        )
 
         session = db.get_session(session_id)
         site = session["site"] if session else managed.site
@@ -1709,35 +1465,6 @@ async def approve_decision(
         async with managed.lock:
             try:
                 exec_result = await executor.execute_async(approved_decision, managed.page)
-            except executor.StaleElementError as exc:
-                logger.warning(
-                    "Stale element halted approved action for session %s: %s",
-                    session_id,
-                    exc,
-                )
-                _record_decision(
-                    session_id,
-                    AdvocateDecision(
-                        verdict=Verdict.BLOCK,
-                        rule="stale_element",
-                        reason=f"Approved action halted safely because the page changed: {exc}",
-                        proposal=approved_decision.proposal,
-                    ),
-                    event_type="decision",
-                    extra_details={
-                        "decision_id": payload.decision_id,
-                        "page_url": managed.page.url or "",
-                        "source": "executor_guard",
-                    },
-                )
-                db.update_decision_status(session_id, payload.decision_id, "failed")
-                db.update_session(
-                    session_id,
-                    status="halted",
-                    browser_status="idle",
-                    current_url=managed.page.url or "",
-                )
-                return
             finally:
                 if managed.active_scan_id:
                     executor.clear_scan(managed.active_scan_id)
@@ -1765,18 +1492,13 @@ async def approve_decision(
             )
 
             # Actual outcome verification — never trust execution success alone
-            if site in _REAL_SITES:
-                await dom_discovery.wait_for_dom_settle_async(managed.page, timeout_ms=3000)
             vr = await verifier.verify_async(
                 exec_result,
                 approved_decision.proposal,
                 managed.page,
                 site_hint=site,
-                expected_outcome=_real_site_expected_outcome(site, managed.task_inputs),
             )
             vr_dict = verifier.serialize_verification(vr)
-            if vr.success and site in _MOCK_STORAGE_KEYS:
-                await _sync_verified_mock_state(site, managed.page)
             post_shot = await recorder.capture_screenshot_async(
                 session_id, "verification_state", managed.page
             )
