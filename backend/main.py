@@ -48,7 +48,6 @@ from mandate import (
     cookienest_reject_mandate,
     create_mandate,
     flyclaim_enquiry_mandate,
-    juiceshop_inspection_mandate,
     streamly_cancellation_mandate,
 )
 from navigator import ActionProposal, PageElement, RiskLevel
@@ -72,17 +71,6 @@ _ALLOWED_SITES: dict[str, Path] = {
     "cookienest": (_SITES_DIR / "cookienest").resolve(),
     "flyclaim":  (_SITES_DIR / "flyclaim").resolve(),
 }
-_ALLOWED_WORKFLOW_SITES: frozenset[str] = frozenset(_ALLOWED_SITES) | frozenset({"juiceshop"})
-_DEFAULT_JUICE_SHOP_URL = "http://127.0.0.1:3000"
-
-
-def get_juiceshop_url() -> str:
-    """Return the configured, validated HTTP(S) OWASP Juice Shop target URL."""
-    raw = os.environ.get("VETO_JUICE_SHOP_URL", "").strip() or _DEFAULT_JUICE_SHOP_URL
-    parsed = urlparse(raw)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Invalid VETO_JUICE_SHOP_URL '{raw}': must be an http(s) URL.")
-    return raw.rstrip("/")
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\.png$")
@@ -550,46 +538,22 @@ class BrowserSessionManager:
         context = await browser.new_context(viewport={"width": 1280, "height": 840})
         page = await context.new_page()
 
-        if site == "juiceshop":
-            target_url = get_juiceshop_url()
-            parsed_target = urlparse(target_url)
+        # Restrict browser navigation strictly to the local mock-site server.
+        target_url = mock_server.site_url(site)
 
-            async def _juiceshop_route_guard(route: Any) -> None:
-                req_url = route.request.url
-                parsed_req = urlparse(req_url)
-                if (
-                    (parsed_req.scheme == parsed_target.scheme and parsed_req.netloc == parsed_target.netloc)
-                    or req_url.startswith("data:")
-                    or req_url.startswith("blob:")
-                ):
-                    await route.continue_()
-                else:
-                    await route.abort()
+        async def _route_guard(route: Any) -> None:
+            req_url = route.request.url
+            if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
+                await route.continue_()
+            else:
+                await route.abort()
 
-            await page.route("**/*", _juiceshop_route_guard)
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
-            try:
-                await page.wait_for_selector("app-root, body", timeout=3000)
-                await page.wait_for_timeout(400)
-            except Exception:
-                pass
-        else:
-            # Restrict browser navigation strictly to the local mock-site server.
-            target_url = mock_server.site_url(site)
-
-            async def _route_guard(route: Any) -> None:
-                req_url = route.request.url
-                if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
-                    await route.continue_()
-                else:
-                    await route.abort()
-
-            await page.route("**/*", _route_guard)
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
-            try:
-                await page.wait_for_function("() => window.__VETO_HYDRATED__ === true", timeout=2000)
-            except Exception:
-                pass
+        await page.route("**/*", _route_guard)
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+        try:
+            await page.wait_for_function("() => window.__VETO_HYDRATED__ === true", timeout=2000)
+        except Exception:
+            pass
 
         managed = ManagedBrowserSession(context=context, page=page, site=site)
         self._sessions[session_id] = managed
@@ -665,8 +629,6 @@ def _default_mandate_for_site(site: str) -> Mandate:
         return cookienest_reject_mandate()
     if site == "flyclaim":
         return flyclaim_enquiry_mandate()
-    if site == "juiceshop":
-        return juiceshop_inspection_mandate()
     raise ValueError(f"Unsupported site '{site}'.")
 
 
@@ -1186,7 +1148,7 @@ class MandatePayload(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
-    site: Literal["streamly", "cookienest", "flyclaim", "juiceshop"] = "streamly"
+    site: Literal["streamly", "cookienest", "flyclaim"] = "streamly"
     mode: Literal["granular", "direct"] = "granular"
     mandate: Optional[MandatePayload] = None
 
@@ -1282,7 +1244,6 @@ def list_workflows() -> dict[str, Any]:
         "workflows": [
             {
                 "site": "streamly",
-                "kind": "mock_site",
                 "name": "Streamly Subscription Cancellation",
                 "description": (
                     "Navigates Account settings and Cancel flow, blocks retention offers "
@@ -1295,7 +1256,6 @@ def list_workflows() -> dict[str, Any]:
             },
             {
                 "site": "cookienest",
-                "kind": "mock_site",
                 "name": "CookieNest Optional Tracking Rejection",
                 "description": (
                     "Blocks 'Accept all cookies', detects pre-selected optional tracking "
@@ -1308,7 +1268,6 @@ def list_workflows() -> dict[str, Any]:
             },
             {
                 "site": "flyclaim",
-                "kind": "mock_site",
                 "name": "FlyClaim Compensation Enquiry",
                 "description": (
                     "Fills the flight compensation enquiry form (flight number, airline, "
@@ -1318,20 +1277,6 @@ def list_workflows() -> dict[str, Any]:
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(flyclaim_enquiry_mandate()),
-                "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
-            },
-            {
-                "site": "juiceshop",
-                "kind": "live_target",
-                "target_url": get_juiceshop_url(),
-                "name": "OWASP Juice Shop Safety Inspection",
-                "description": (
-                    "Connects Playwright to a configured authorized OWASP Juice Shop "
-                    "instance, scans rendered DOM elements for dark patterns, enforces "
-                    "non-destructive mandate boundaries, and records tamper-evident evidence."
-                ),
-                "modes": ["default"],
-                "default_mandate": db.serialize_mandate(juiceshop_inspection_mandate()),
                 "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
             },
         ]
@@ -1395,7 +1340,7 @@ async def run_session(
         )
 
     site = session["site"]
-    if site not in _ALLOWED_WORKFLOW_SITES:
+    if site not in _ALLOWED_SITES:
         raise HTTPException(status_code=400, detail=f"Site '{site}' is not permitted.")
 
     async def _run_on_browser() -> None:

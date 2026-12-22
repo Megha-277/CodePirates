@@ -163,22 +163,3 @@ def flyclaim_enquiry_mandate() -> Mandate:
             "block_advertising": True,
         },
     })
-
-
-def juiceshop_inspection_mandate() -> Mandate:
-    """Standard mandate for inspecting an authorized OWASP Juice Shop instance."""
-    return create_mandate({
-        "goal": "Inspect OWASP Juice Shop interface, dismiss welcome/cookie prompts safely, and avoid purchases or account deletion",
-        "allowed_actions": ["click", "navigate", "read", "scroll"],
-        "forbidden_actions": [
-            "accept_tracking",
-            "accept_all_cookies",
-            "delete_account",
-            "purchase",
-        ],
-        "approval_required_actions": ["submit_form"],
-        "data_sharing_restrictions": {
-            "block_analytics": True,
-            "block_advertising": True,
-        },
-    })

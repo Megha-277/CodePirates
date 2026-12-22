@@ -176,9 +176,7 @@ export default function App() {
         if (initial?.default_mandate) {
           setDraftMandate(cloneMandate(initial.default_mandate));
         }
-        refreshAllMockStates(
-          list.filter((w) => w.kind !== 'live_target' && w.site !== 'juiceshop').map((w) => w.site)
-        );
+        refreshAllMockStates(list.map((w) => w.site));
       })
       .catch((err) => {
         if (!mounted) return;
@@ -269,9 +267,7 @@ export default function App() {
 
       const progressed = await runSession(created.session_id, created.session_token);
       setSessionData(progressed);
-      if (selectedSite !== 'juiceshop') {
-        await refreshAllMockStates([selectedSite]);
-      }
+      await refreshAllMockStates([selectedSite]);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -286,10 +282,7 @@ export default function App() {
     try {
       const updated = await approveDecision(sessionId, sessionToken, decisionId);
       setSessionData(updated);
-      const targetSite = updated?.session?.site || selectedSite;
-      if (targetSite !== 'juiceshop') {
-        await refreshAllMockStates([targetSite]);
-      }
+      await refreshAllMockStates([updated?.session?.site || selectedSite]);
     } catch (err) {
       setError(err.message);
     } finally {
