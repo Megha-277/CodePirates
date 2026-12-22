@@ -49,6 +49,7 @@ from mandate import (
     cookienest_reject_mandate,
     create_mandate,
     flyclaim_enquiry_mandate,
+    guardian_cookie_mandate,
     streamly_cancellation_mandate,
     wikipedia_research_mandate,
 )
@@ -78,6 +79,22 @@ _REAL_SITES: dict[str, dict[str, Any]] = {
         "start_url": "https://en.wikipedia.org/wiki/Special:Search",
         "allowed_hosts": frozenset({"en.wikipedia.org", "upload.wikimedia.org"}),
         "default_inputs": {"search_query": "Playwright (software)"},
+    },
+    "guardian": {
+        "start_url": "https://www.theguardian.com/",
+        # Allow theguardian.com + their Sourcepoint CMP infrastructure so the
+        # consent banner loads, plus CDN assets needed for the page to render.
+        "allowed_hosts": frozenset({
+            "www.theguardian.com",
+            "theguardian.com",
+            "sourcepoint.theguardian.com",
+            "cdn.privacy-mgmt.com",
+            "sp-prod.net",
+            "assets.guim.co.uk",
+            "i.guim.co.uk",
+            "pasteup.guim.co.uk",
+        }),
+        "default_inputs": {},
     },
 }
 _ALL_SUPPORTED_SITES: frozenset[str] = frozenset(_ALLOWED_SITES) | frozenset(_REAL_SITES)
@@ -723,6 +740,8 @@ def _default_mandate_for_site(site: str) -> Mandate:
         return flyclaim_enquiry_mandate()
     if site == "wikipedia":
         return wikipedia_research_mandate()
+    if site == "guardian":
+        return guardian_cookie_mandate()
     raise ValueError(f"Unsupported site '{site}'.")
 
 
@@ -753,15 +772,19 @@ def _real_site_expected_outcome(
     site: str,
     task_inputs: Optional[dict[str, str]] = None,
 ) -> Optional[dict[str, Any]]:
-    if site != "wikipedia":
-        return None
-    query = str((task_inputs or {}).get("search_query") or "Playwright (software)").strip()
-    topic_stem = query.split("(")[0].strip() or query
-    return {
-        "url_contains": "wikipedia.org",
-        "title_contains": topic_stem,
-        "heading_contains": topic_stem,
-    }
+    if site == "wikipedia":
+        query = str((task_inputs or {}).get("search_query") or "Playwright (software)").strip()
+        topic_stem = query.split("(")[0].strip() or query
+        return {
+            "url_contains": "wikipedia.org",
+            "title_contains": topic_stem,
+            "heading_contains": topic_stem,
+        }
+    if site == "guardian":
+        return {
+            "url_contains": "theguardian.com",
+        }
+    return None
 
 
 def _record_decision(
@@ -1177,6 +1200,11 @@ async def _run_pipeline_until_pause_or_done(
         )
         db.update_session(session_id, current_url=page.url or "")
 
+        # Keep the shared mock-site state current after every successful VETO
+        # action, including actions that do not yet complete the full workflow.
+        if exec_result.success and managed.site in _MOCK_STORAGE_KEYS:
+            await _sync_verified_mock_state(managed.site, page)
+
         # In CookieNest direct mode, clicking "Reject optional cookies" completes the goal.
         if (
             managed.site == "cookienest"
@@ -1366,7 +1394,7 @@ class MandatePayload(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
-    site: Literal["streamly", "cookienest", "flyclaim", "wikipedia"] = "streamly"
+    site: Literal["streamly", "cookienest", "flyclaim", "wikipedia", "guardian"] = "streamly"
     mode: Literal["granular", "direct"] = "granular"
     mandate: Optional[MandatePayload] = None
     task_inputs: Optional[dict[str, str]] = None
@@ -1449,10 +1477,31 @@ def update_mock_state(site: str, payload: MockStateUpdateRequest) -> dict[str, A
 
 
 @app.post("/mock-state/{site}/reset")
-def reset_mock_state(site: str) -> dict[str, Any]:
+async def reset_mock_state(site: str) -> dict[str, Any]:
     if site not in _ALLOWED_SITES:
         raise HTTPException(status_code=404, detail=f"Unsupported mock site '{site}'.")
     reset_val = db.reset_mock_site_state(site)
+
+    # Also clear the Playwright page's localStorage for any active session on
+    # this site, so the browser doesn't re-sync stale state back to the DB.
+    storage_key = _MOCK_STORAGE_KEYS.get(site)
+    if storage_key:
+        async def _clear_page_storage() -> None:
+            for managed in list(browser_manager._sessions.values()):
+                if managed.site == site:
+                    try:
+                        await managed.page.evaluate(
+                            "(k) => window.localStorage.removeItem(k)",
+                            storage_key,
+                        )
+                    except Exception:
+                        pass  # Page may have been closed; ignore silently
+
+        try:
+            await browser_manager.run_on_browser_loop(_clear_page_storage)
+        except Exception:
+            pass  # Non-fatal — DB is already reset
+
     return {"site": site, "state": reset_val}
 
 
@@ -1511,6 +1560,22 @@ def list_workflows() -> dict[str, Any]:
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(wikipedia_research_mandate()),
+                "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
+            },
+            {
+                "site": "guardian",
+                "name": "The Guardian — Reject Optional Cookies",
+                "is_real_site": True,
+                "start_url": _REAL_SITES["guardian"]["start_url"],
+                "default_inputs": _REAL_SITES["guardian"]["default_inputs"],
+                "description": (
+                    "Opens The Guardian (theguardian.com), dynamically discovers the live "
+                    "cookie consent banner using Playwright DOM inspection, identifies optional "
+                    "tracking categories from accessible labels, pauses for user approval "
+                    "before saving the preference, and verifies the consent was actually saved."
+                ),
+                "modes": ["default"],
+                "default_mandate": db.serialize_mandate(guardian_cookie_mandate()),
                 "mandatory_forbidden_actions": sorted(_MANDATORY_FORBIDDEN_ACTIONS),
             },
         ]
@@ -1742,7 +1807,16 @@ async def approve_decision(
                 if managed.active_scan_id:
                     executor.clear_scan(managed.active_scan_id)
                     managed.active_scan_id = ""
-            await managed.page.wait_for_timeout(150)
+            # Give the page enough time to fully process the click event: state
+            # writes, DOM re-render, and any synchronous localStorage updates.
+            # 150 ms was too short for Streamly's saveState + showView chain.
+            await managed.page.wait_for_timeout(400)
+
+            # Sync mock-site state immediately after the action so the DB
+            # reflects the new localStorage BEFORE verify_async reads it.
+            if exec_result.success and site in _MOCK_STORAGE_KEYS:
+                await _sync_verified_mock_state(site, managed.page)
+
             screenshot = await recorder.capture_screenshot_async(
                 session_id, "post_approval_execution", managed.page
             )

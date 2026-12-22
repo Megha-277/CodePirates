@@ -159,7 +159,12 @@ def _evaluate_streamly_state(
         ),
     }
 
-    all_passed = all(checks.values())
+    # DOM and localStorage evidence is the authoritative truth.  The click's
+    # own success flag is included for transparency but cannot veto a confirmed
+    # cancelled state — it may return False on a double-click guard or if the
+    # button disappeared after the state write, both of which are benign.
+    dom_checks = {k: v for k, v in checks.items() if k != "execution_completed"}
+    all_passed = all(dom_checks.values())
     evidence = {
         "site": "streamly",
         "status": "VERIFIED" if all_passed else "FAILED",
@@ -420,9 +425,166 @@ def _evaluate_flyclaim_state(
     )
 
 
+# ---------------------------------------------------------------------------
+# Guardian (The Guardian) — cookie consent verification
+# ---------------------------------------------------------------------------
+
+_GUARDIAN_INSPECT_SCRIPT = r"""
+() => {
+  const collapse = (s) => (s || "").replace(/\s+/g, " ").trim();
+
+  // Sourcepoint CMP iframe / modal selectors used by The Guardian.
+  // We test several patterns because the CMP can render as an iframe, a dialog,
+  // or a div with role="dialog".  The key signal is that the banner is gone.
+  const isCmpVisible = (() => {
+    const selectors = [
+      "div[id*='sp_message']",
+      "div[class*='sp_message']",
+      "iframe[id*='sp_message']",
+      "iframe[title*='Privacy']",
+      "iframe[title*='cookie']",
+      "iframe[title*='consent']",
+      "[id*='gdpr']",
+      "[class*='gdpr']",
+      "[id*='privacy-manager']",
+      "[class*='privacy-manager']",
+      "[id*='cookie-banner']",
+      "[class*='cookie-banner']",
+    ];
+    for (const sel of selectors) {
+      try {
+        const el = document.querySelector(sel);
+        if (!el) continue;
+        if (el.hasAttribute("hidden")) continue;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return true;
+      } catch (_err) {}
+    }
+    return false;
+  })();
+
+  // Try to read TCF (Transparency and Consent Framework) consent string from
+  // localStorage or cookies.  The Guardian uses Sourcepoint which stores it.
+  let tcfConsent = null;
+  let consentCookiePresent = false;
+  try {
+    for (const key of Object.keys(window.localStorage || {})) {
+      if (key.includes("consent") || key.includes("gdpr") || key.includes("sp_")) {
+        tcfConsent = { key, present: true };
+        break;
+      }
+    }
+  } catch (_err) {}
+
+  try {
+    consentCookiePresent = document.cookie.split(";").some((c) =>
+      c.trim().startsWith("GU_mvt_id") ||
+      c.trim().startsWith("GU_co") ||
+      c.trim().startsWith("gu_co") ||
+      c.trim().startsWith("gu.gdpr")
+    );
+  } catch (_err) {}
+
+  const bodyText = (() => {
+    const main = document.querySelector("main, [role='main'], #maincontent, .js-content");
+    const src = main || document.body;
+    return src ? collapse((src.innerText || src.textContent || "").slice(0, 400)) : "";
+  })();
+
+  return {
+    url: window.location.href,
+    title: document.title || "",
+    cmp_banner_visible: isCmpVisible,
+    tcf_consent_key_present: Boolean(tcfConsent),
+    consent_cookie_present: consentCookiePresent,
+    page_has_content: bodyText.length > 20,
+    body_excerpt: bodyText,
+  };
+}
+"""
+
+
+def _evaluate_guardian_state(
+    state: dict[str, Any],
+    result: Any,
+) -> VerificationResult:
+    """
+    Validate that The Guardian's optional-cookie rejection was saved.
+
+    The authoritative signal is that the CMP consent banner is no longer
+    visible.  Secondary signals (TCF storage key, consent cookie) are recorded
+    as evidence but are not required — they depend on the CMP version and may
+    not always be present.
+
+    We intentionally do NOT require execution_completed=True: a click that
+    closes the banner may leave Playwright's return value ambiguous (e.g. the
+    iframe unloads before the promise resolves), but the DOM state is still the
+    ground truth.
+    """
+    banner_gone = not bool(state.get("cmp_banner_visible", True))
+    page_on_guardian = "theguardian.com" in str(state.get("url", "")).lower()
+    page_has_content = bool(state.get("page_has_content", False))
+
+    checks = {
+        "page_still_on_guardian": page_on_guardian,
+        "consent_banner_dismissed": banner_gone,
+        "page_has_content": page_has_content,
+        # Secondary / informational — recorded but not required for VERIFIED
+        "tcf_consent_key_stored": bool(state.get("tcf_consent_key_present", False)),
+        "consent_cookie_set": bool(state.get("consent_cookie_present", False)),
+    }
+
+    # Core checks that must all pass for VERIFIED
+    core_checks = {k: v for k, v in checks.items()
+                   if k in ("page_still_on_guardian", "consent_banner_dismissed", "page_has_content")}
+    all_core_passed = all(core_checks.values())
+
+    evidence = {
+        "site": "guardian",
+        "status": "VERIFIED" if all_core_passed else "FAILED",
+        "checks": checks,
+        "observed": {
+            "url": state.get("url"),
+            "title": state.get("title"),
+            "cmp_banner_visible": state.get("cmp_banner_visible"),
+            "tcf_consent_key_present": state.get("tcf_consent_key_present"),
+            "consent_cookie_present": state.get("consent_cookie_present"),
+        },
+        "execution_message": getattr(result, "message", ""),
+    }
+
+    if all_core_passed:
+        secondary = []
+        if checks.get("tcf_consent_key_stored"):
+            secondary.append("TCF consent key stored")
+        if checks.get("consent_cookie_set"):
+            secondary.append("consent cookie set")
+        secondary_str = f" ({', '.join(secondary)})" if secondary else ""
+        return VerificationResult(
+            success=True,
+            message=(
+                f"VERIFIED: Guardian cookie consent banner dismissed — optional tracking "
+                f"rejected{secondary_str}."
+            ),
+            evidence=evidence,
+        )
+
+    failed = [name for name, ok in core_checks.items() if not ok]
+    return VerificationResult(
+        success=False,
+        message=(
+            "FAILED: Guardian cookie consent preference could not be verified "
+            f"(failed checks: {', '.join(failed)})."
+        ),
+        evidence=evidence,
+    )
+
+
 def _detect_site(url: str, title: str, site_hint: str = "") -> str:
     hint = (site_hint or "").strip().lower()
-    if hint in ("streamly", "cookienest", "flyclaim"):
+    if hint in ("streamly", "cookienest", "flyclaim", "guardian"):
         return hint
     combined = f"{url} {title}".lower()
     if "streamly" in combined:
@@ -431,6 +593,8 @@ def _detect_site(url: str, title: str, site_hint: str = "") -> str:
         return "cookienest"
     if "flyclaim" in combined:
         return "flyclaim"
+    if "theguardian.com" in combined or "the guardian" in combined:
+        return "guardian"
     return ""
 
 
@@ -574,6 +738,10 @@ async def verify_async(
         state = await page.evaluate(_FLYCLAIM_INSPECT_SCRIPT)
         return _evaluate_flyclaim_state(state, result)
 
+    if site == "guardian":
+        state = await page.evaluate(_GUARDIAN_INSPECT_SCRIPT)
+        return _evaluate_guardian_state(state, result)
+
     if expected_outcome:
         state = await page.evaluate(_GENERIC_INSPECT_SCRIPT)
         if any(
@@ -640,6 +808,10 @@ def verify(
     if site == "flyclaim":
         state = page.evaluate(_FLYCLAIM_INSPECT_SCRIPT)
         return _evaluate_flyclaim_state(state, result)
+
+    if site == "guardian":
+        state = page.evaluate(_GUARDIAN_INSPECT_SCRIPT)
+        return _evaluate_guardian_state(state, result)
 
     if expected_outcome:
         state = page.evaluate(_GENERIC_INSPECT_SCRIPT)

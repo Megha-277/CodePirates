@@ -55,7 +55,8 @@ function summarizeMockState(site, mockState) {
   if (site === 'flyclaim') {
     return mockState?.status === 'submitted' ? 'Submitted' : 'Draft';
   }
-  return 'Ready';
+  // Real sites — no persistent mock state
+  return 'Live site';
 }
 
 function ReadOnlyActionList({ label, hint, items, toneClass }) {
@@ -237,23 +238,36 @@ export default function MandateCard({
                         {siteStatus}
                       </span>
                       <div className="flex items-center gap-2.5 shrink-0">
-                        <a
-                          href={getMockSiteUrl(wf.site)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-limeaccent hover:underline font-medium"
-                        >
-                          Open ↗
-                        </a>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => onResetMockSite(wf.site)}
-                          className="text-mutedtext hover:text-warmwhite underline cursor-pointer disabled:opacity-40"
-                          title={`Reset ${wf.site} back to initial demo state`}
-                        >
-                          Reset
-                        </button>
+                        {wf.is_real_site ? (
+                          <a
+                            href={wf.start_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-limeaccent hover:underline font-medium"
+                          >
+                            Open ↗
+                          </a>
+                        ) : (
+                          <>
+                            <a
+                              href={getMockSiteUrl(wf.site)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-limeaccent hover:underline font-medium"
+                            >
+                              Open ↗
+                            </a>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => onResetMockSite(wf.site)}
+                              className="text-mutedtext hover:text-warmwhite underline cursor-pointer disabled:opacity-40"
+                              title={`Reset ${wf.site} back to initial demo state`}
+                            >
+                              Reset
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>

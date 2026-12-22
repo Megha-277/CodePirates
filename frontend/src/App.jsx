@@ -107,8 +107,10 @@ export default function App() {
     }
   }, [theme]);
 
-  async function refreshAllMockStates(siteList = ['streamly', 'cookienest', 'flyclaim']) {
-    const mockSites = siteList.filter((s) => s !== 'wikipedia');
+  async function refreshAllMockStates(siteList) {
+    const knownMockSites = workflows.filter((w) => !w.is_real_site).map((w) => w.site);
+    const mockSites = (siteList || knownMockSites)
+      .filter((s) => Boolean(s) && knownMockSites.includes(s));
     if (mockSites.length === 0) return;
     try {
       const entries = await Promise.all(
@@ -195,6 +197,12 @@ export default function App() {
     try {
       const res = await resetMockSiteState(site);
       setMockStates((prev) => ({ ...prev, [site]: res.state }));
+      await refreshAllMockStates([site]);
+      // If the current session was running on this site, clear it so the
+      // dashboard shows a clean slate and old evidence doesn't mislead.
+      if (session?.site === site) {
+        handleResetSession();
+      }
     } catch (err) {
       setError(`Could not reset ${site} demo state: ${err.message}`);
     }

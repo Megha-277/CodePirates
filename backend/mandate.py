@@ -191,3 +191,29 @@ def wikipedia_research_mandate() -> Mandate:
             "block_advertising": True,
         },
     })
+
+
+def guardian_cookie_mandate() -> Mandate:
+    """Standard mandate for rejecting optional cookies on The Guardian."""
+    return create_mandate({
+        "goal": "Reject optional tracking cookies on The Guardian website",
+        "allowed_actions": [
+            "click",
+            "navigate",
+            "read",
+            "scroll",
+        ],
+        "forbidden_actions": [
+            "accept_tracking",
+            "accept_all_cookies",
+            "accept_retention_offer",
+            "delete_account",
+            "purchase",
+        ],
+        "approval_required_actions": ["submit_form"],
+        "data_sharing_restrictions": {
+            "block_analytics": True,
+            "block_advertising": True,
+            "block_personalisation": True,
+        },
+    })
