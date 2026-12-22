@@ -236,10 +236,11 @@ def _validate_candidate(proposal, page) -> None:
             f"Element {sel!r} is disabled."
         )
 
-    registered_text = registered.text.strip().lower()
+    registered_text = " ".join(registered.text.split()).lower()
     if registered_text:
         try:
-            live_text = (locator.inner_text() or "").strip().lower()
+            aria_label = " ".join((locator.get_attribute("aria-label") or "").split()).lower()
+            live_text = aria_label if aria_label else " ".join((locator.inner_text() or "").split()).lower()
         except Exception:
             live_text = ""
         if live_text and live_text != registered_text:
@@ -553,7 +554,8 @@ async def _validate_candidate_async(proposal, page) -> None:
     registered_text = " ".join(registered.text.split()).lower()
     if registered_text:
         try:
-            live_text = " ".join((await locator.inner_text() or "").split()).lower()
+            aria_label = " ".join((await locator.get_attribute("aria-label") or "").split()).lower()
+            live_text = aria_label if aria_label else " ".join((await locator.inner_text() or "").split()).lower()
         except Exception:
             live_text = ""
         if live_text and live_text != registered_text:

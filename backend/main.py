@@ -89,13 +89,115 @@ def _format_exception(exc: BaseException) -> str:
 # Environment configuration
 # ---------------------------------------------------------------------------
 
+DEFAULT_PRODUCTION_FRONTEND_URL = "https://codepirates-frontend.onrender.com"
+DEFAULT_PRODUCTION_BACKEND_URL = "https://codepirates.onrender.com"
+_DEV_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+
+
+def is_production() -> bool:
+    """Return True when running in a deployed production environment (e.g. Render)."""
+    env = os.environ.get("VETO_ENV", "").strip().lower()
+    if env in ("prod", "production"):
+        return True
+    if os.environ.get("RENDER", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("RENDER_EXTERNAL_URL", "").strip():
+        return True
+    return False
+
+
+def get_public_frontend_url() -> str:
+    """Return configured public frontend origin, defaulting to Render URL in production."""
+    raw = os.environ.get("VETO_PUBLIC_FRONTEND_URL", "").strip().rstrip("/")
+    if raw:
+        return raw
+    return DEFAULT_PRODUCTION_FRONTEND_URL if is_production() else ""
+
+
+def get_public_backend_url() -> str:
+    """Return configured public backend origin, defaulting to Render URL in production."""
+    raw = (
+        os.environ.get("VETO_PUBLIC_BACKEND_URL", "").strip()
+        or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    ).rstrip("/")
+    if raw:
+        return raw
+    return DEFAULT_PRODUCTION_BACKEND_URL if is_production() else ""
+
+
+def get_mock_site_base_url() -> str:
+    """
+    Return the base URL under which mock sites are served for Playwright.
+
+    In production (or when VETO_MOCK_SITE_BASE_URL is set), Playwright navigates
+    directly to the deployed public mock-site URLs so recorded JSON logs contain
+    public URLs instead of ephemeral loopback addresses.
+    """
+    explicit = os.environ.get("VETO_MOCK_SITE_BASE_URL", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    pub_frontend = get_public_frontend_url()
+    if is_production() and pub_frontend:
+        return f"{pub_frontend}/sites"
+    return ""
+
+
+def get_target_site_url(site: str) -> str:
+    """Resolve the URL Playwright should open for one of the three mock sites."""
+    if site not in _ALLOWED_SITES:
+        raise ValueError(f"Unsupported site '{site}'. Navigation restricted to mock sites.")
+    remote_base = get_mock_site_base_url()
+    if remote_base:
+        return f"{remote_base}/{site}/index.html"
+    return mock_server.site_url(site)
+
+
+def _is_allowed_browser_url(url: str) -> bool:
+    """Allow mock-site server URLs, plus deployed frontend/backend origins when configured."""
+    if not url:
+        return False
+    if url.startswith("data:") or url.startswith("blob:"):
+        return True
+    if mock_server.is_allowed_url(url):
+        return True
+    parsed = urlparse(url)
+    allowed_origins: set[tuple[str, str]] = set()
+    for base in (get_mock_site_base_url(), get_public_frontend_url(), get_public_backend_url()):
+        if not base:
+            continue
+        pb = urlparse(base)
+        if pb.scheme and pb.netloc:
+            allowed_origins.add((pb.scheme, pb.netloc))
+    if (parsed.scheme, parsed.netloc) in allowed_origins:
+        return (
+            parsed.path.startswith("/mock-state/")
+            or parsed.path.startswith("/sites/")
+            or any(parsed.path.startswith(f"/{site}/") for site in _ALLOWED_SITES)
+            or parsed.path == "/favicon.ico"
+        )
+    return False
+
+
 def _get_cors_origins() -> list[str]:
-    raw = os.environ.get(
-        "VETO_CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
+    raw = os.environ.get("VETO_CORS_ORIGINS", "").strip()
+    if raw:
+        origins = [origin.strip() for origin in raw.split(",") if origin.strip() and origin.strip() != "*"]
+    elif is_production():
+        origins = [u for u in (get_public_frontend_url(), get_public_backend_url()) if u]
+    else:
+        origins = list(_DEV_CORS_ORIGINS)
+
+    pub_frontend = get_public_frontend_url()
+    if pub_frontend and pub_frontend not in origins:
+        origins.append(pub_frontend)
+    return origins or (
+        [DEFAULT_PRODUCTION_FRONTEND_URL] if is_production() else list(_DEV_CORS_ORIGINS)
     )
-    origins = [origin.strip() for origin in raw.split(",") if origin.strip() and origin.strip() != "*"]
-    return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
 def _get_rate_limit_per_minute() -> int:
@@ -538,12 +640,12 @@ class BrowserSessionManager:
         context = await browser.new_context(viewport={"width": 1280, "height": 840})
         page = await context.new_page()
 
-        # Restrict browser navigation strictly to the local mock-site server.
-        target_url = mock_server.site_url(site)
+        # Restrict browser navigation strictly to allowed mock-site and backend origins.
+        target_url = get_target_site_url(site)
 
         async def _route_guard(route: Any) -> None:
             req_url = route.request.url
-            if mock_server.is_allowed_url(req_url) or req_url.startswith("data:"):
+            if _is_allowed_browser_url(req_url):
                 await route.continue_()
             else:
                 await route.abort()
@@ -942,6 +1044,10 @@ async def _run_pipeline_until_pause_or_done(
         )
         exec_result = await executor.execute_async(next_decision, page)
         await page.wait_for_timeout(120)
+        try:
+            await page.evaluate("() => window.__VETO_SYNC_PROMISE__ || null")
+        except Exception:
+            pass
         screenshot = await recorder.capture_screenshot_async(
             session_id, f"step{step}_{next_decision.proposal.kind}", page
         )
@@ -1109,7 +1215,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    if path.startswith("/session"):
+    if path.startswith("/session") or path.startswith("/mock-state/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1244,7 +1350,7 @@ def list_workflows() -> dict[str, Any]:
                 "description": (
                     "Navigates Account settings and Cancel flow, blocks retention offers "
                     "and fake urgency timers, pauses for approval before final cancellation, "
-                    "and verifies live DOM and localStorage state."
+                    "and verifies live DOM and backend state."
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(streamly_cancellation_mandate()),
@@ -1269,7 +1375,7 @@ def list_workflows() -> dict[str, Any]:
                     "Fills the flight compensation enquiry form (flight number, airline, "
                     "travel date, route, passenger details), blocks tracking acceptance, "
                     "pauses for approval before final submission, and verifies the "
-                    "confirmation step and localStorage state."
+                    "confirmation step and backend state."
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(flyclaim_enquiry_mandate()),
@@ -1470,6 +1576,10 @@ async def approve_decision(
                     executor.clear_scan(managed.active_scan_id)
                     managed.active_scan_id = ""
             await managed.page.wait_for_timeout(150)
+            try:
+                await managed.page.evaluate("() => window.__VETO_SYNC_PROMISE__ || null")
+            except Exception:
+                pass
             screenshot = await recorder.capture_screenshot_async(
                 session_id, "post_approval_execution", managed.page
             )

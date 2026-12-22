@@ -243,6 +243,32 @@ async def capture_screenshot_async(
     }
 
 
+def _resolve_public_frontend_url() -> str:
+    raw = os.environ.get("VETO_PUBLIC_FRONTEND_URL", "").strip().rstrip("/")
+    if raw:
+        return raw
+    env = os.environ.get("VETO_ENV", "").strip().lower()
+    if (
+        env in ("prod", "production")
+        or os.environ.get("RENDER", "").strip().lower() in ("1", "true", "yes")
+        or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    ):
+        return "https://codepirates-frontend.onrender.com"
+    return ""
+
+
+def _to_public_site_url(url: str, public_frontend: str) -> str:
+    if not url or not public_frontend:
+        return url
+    match = re.match(r"^http://(?:127\.0\.0\.1|localhost)(?::\d+)?(/(?:sites/)?(?:streamly|cookienest|flyclaim)/.*)$", url)
+    if not match:
+        return url
+    suffix = match.group(1)
+    if not suffix.startswith("/sites/"):
+        suffix = f"/sites{suffix}"
+    return f"{public_frontend}{suffix}"
+
+
 def build_evidence_bundle(
     session_id: str,
     *,
@@ -254,6 +280,13 @@ def build_evidence_bundle(
     if session is None:
         raise ValueError(f"Session '{safe_sid}' not found.")
 
+    public_frontend = _resolve_public_frontend_url()
+    if public_frontend and session.get("current_url"):
+        session = {
+            **session,
+            "current_url": _to_public_site_url(str(session["current_url"]), public_frontend),
+        }
+
     events = db.get_session_events(safe_sid, db_path=db_path)
     detections = db.get_session_detections(safe_sid, db_path=db_path)
     chain_status = verify_chain(safe_sid, db_path=db_path)
@@ -264,7 +297,7 @@ def build_evidence_bundle(
         if isinstance(shot, dict) and shot.get("path"):
             screenshots.append(shot)
 
-    return {
+    bundle: dict[str, Any] = {
         "schema_version": "1.0",
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "session": session,
@@ -273,6 +306,9 @@ def build_evidence_bundle(
         "screenshots": screenshots,
         "events": events,
     }
+    if public_frontend:
+        bundle["public_frontend_url"] = public_frontend
+    return bundle
 
 
 def export_evidence(
