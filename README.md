@@ -35,7 +35,7 @@ cd ..
 copy .env.example .env          # Linux/macOS: cp .env.example .env
 ```
 
-If Playwright's bundled Chromium fails to launch on Windows, VETO automatically falls back to installed Chrome or Edge (override via `VETO_BROWSER_CHANNEL=chrome` or `msedge`).
+VETO uses Playwright's bundled Chromium by default. Set `VETO_BROWSER_CHANNEL=chrome` or `msedge` only when that branded browser is installed on the host.
 
 ## Run
 

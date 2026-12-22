@@ -453,9 +453,10 @@ class BrowserSessionManager:
                         raise
                 headless = _is_headless()
                 explicit_channel = _get_browser_channel()
-                candidates: list[Optional[str]] = (
-                    [explicit_channel] if explicit_channel else [None, "chrome", "msedge"]
-                )
+                # Use Playwright's installed Chromium by default. Branded
+                # channels are opt-in because they are usually absent on hosts
+                # such as Render; trying them after Chromium masks its real error.
+                candidates: list[Optional[str]] = [explicit_channel or None]
                 last_exc: Optional[Exception] = None
                 for channel in candidates:
                     try:
