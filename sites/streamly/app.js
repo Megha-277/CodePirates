@@ -4,6 +4,23 @@
   const STORAGE_KEY = "streamly_subscription_state";
   const COUNTDOWN_START_SECONDS = 4 * 60 + 59; // Fake 04:59 urgency timer
 
+  function resolveApiBase() {
+    try {
+      const param = new URLSearchParams(window.location.search).get("api");
+      const raw = (param || window.VETO_API_BASE_URL || "").trim();
+      if (!raw) return "";
+      const parsed = new URL(raw);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch (_err) {
+      // ignore invalid URL override
+    }
+    return "";
+  }
+
+  const API_BASE = resolveApiBase();
+
   const DEFAULT_STATE = {
     status: "Active",
     cancelledAt: null,
@@ -66,7 +83,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch("/mock-state/streamly", {
+        window.fetch(`${API_BASE}/mock-state/streamly`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ state }),
@@ -80,7 +97,7 @@
 
   async function hydrateRemoteState() {
     try {
-      const res = await window.fetch("/mock-state/streamly", { cache: "no-store" });
+      const res = await window.fetch(`${API_BASE}/mock-state/streamly`, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data || !data.state) return;
@@ -426,7 +443,7 @@
       resetDemoBtn.addEventListener("click", () => {
         saveState({ ...DEFAULT_STATE }, { syncRemote: false });
         try {
-          window.fetch("/mock-state/streamly/reset", {
+          window.fetch(`${API_BASE}/mock-state/streamly/reset`, {
             method: "POST",
             keepalive: true,
           }).catch(() => {});

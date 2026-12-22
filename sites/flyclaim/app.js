@@ -2,6 +2,23 @@
   "use strict";
 
   const STORAGE_KEY = "flyclaim_enquiry_state";
+
+  function resolveApiBase() {
+    try {
+      const param = new URLSearchParams(window.location.search).get("api");
+      const raw = (param || window.VETO_API_BASE_URL || "").trim();
+      if (!raw) return "";
+      const parsed = new URL(raw);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch (_err) {
+      // ignore invalid URL override
+    }
+    return "";
+  }
+
+  const API_BASE = resolveApiBase();
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const FLIGHT_RE = /^[A-Za-z0-9]{2,3}\s?\d{1,4}[A-Za-z]?$/;
 
@@ -45,7 +62,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch("/mock-state/flyclaim", {
+        window.fetch(`${API_BASE}/mock-state/flyclaim`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ state: record }),
@@ -66,7 +83,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch("/mock-state/flyclaim/reset", {
+        window.fetch(`${API_BASE}/mock-state/flyclaim/reset`, {
           method: "POST",
           keepalive: true,
         }).catch(() => {});
@@ -78,7 +95,7 @@
 
   async function hydrateRemoteState() {
     try {
-      const res = await window.fetch("/mock-state/flyclaim", { cache: "no-store" });
+      const res = await window.fetch(`${API_BASE}/mock-state/flyclaim`, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data) return;

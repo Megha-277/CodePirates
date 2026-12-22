@@ -1,4 +1,5 @@
 import React from 'react';
+import { getMockSiteUrl } from '../api';
 
 const ACTION_LABELS = {
   click: 'Click buttons & links',
@@ -237,7 +238,7 @@ export default function MandateCard({
                       </span>
                       <div className="flex items-center gap-2.5 shrink-0">
                         <a
-                          href={`/sites/${wf.site}/index.html`}
+                          href={getMockSiteUrl(wf.site)}
                           target="_blank"
                           rel="noreferrer"
                           className="text-limeaccent hover:underline font-medium"

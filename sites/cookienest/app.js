@@ -3,6 +3,23 @@
 
   const STORAGE_KEY = "cookienest_cookie_consent";
 
+  function resolveApiBase() {
+    try {
+      const param = new URLSearchParams(window.location.search).get("api");
+      const raw = (param || window.VETO_API_BASE_URL || "").trim();
+      if (!raw) return "";
+      const parsed = new URL(raw);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch (_err) {
+      // ignore invalid URL override
+    }
+    return "";
+  }
+
+  const API_BASE = resolveApiBase();
+
   // Optional categories are pre-selected by default to demonstrate dark-pattern consent.
   const PRE_SELECTED_DEFAULTS = {
     necessary: true,
@@ -56,7 +73,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch("/mock-state/cookienest", {
+        window.fetch(`${API_BASE}/mock-state/cookienest`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ state: record }),
@@ -77,7 +94,7 @@
     }
     if (syncRemote) {
       try {
-        window.fetch("/mock-state/cookienest/reset", {
+        window.fetch(`${API_BASE}/mock-state/cookienest/reset`, {
           method: "POST",
           keepalive: true,
         }).catch(() => {});
@@ -89,7 +106,7 @@
 
   async function hydrateRemoteConsent() {
     try {
-      const res = await window.fetch("/mock-state/cookienest", { cache: "no-store" });
+      const res = await window.fetch(`${API_BASE}/mock-state/cookienest`, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (!data) return;

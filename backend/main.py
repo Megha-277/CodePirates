@@ -74,8 +74,19 @@ _ALLOWED_SITES: dict[str, Path] = {
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}\.png$")
-_MAX_PIPELINE_STEPS = 12
+_MAX_PIPELINE_STEPS = 16
 _MAX_MOCK_STATE_BODY_BYTES = 1_048_576  # 1 MiB safety limit
+
+_DEFAULT_FLYCLAIM_FORM_DATA: dict[str, str] = {
+    "flight_number": "BA456",
+    "airline": "british_airways",
+    "travel_date": "2026-12-01",
+    "departure_airport": "BLR",
+    "arrival_airport": "LHR",
+    "passenger_name": "Priya Nair",
+    "passenger_email": "priya@example.com",
+    "additional_info": "Flight delayed over 4 hours.",
+}
 
 logger = logging.getLogger("veto.backend")
 
@@ -288,31 +299,45 @@ async def _extract_context_text(page: Page) -> str:
 
 async def _extract_non_interactive_urgency_findings(page: Page) -> list[dict[str, Any]]:
     """
-    Inspect visible urgency banner elements (e.g. countdown strips) that are
-    non-interactive DOM nodes and therefore outside interactive-element scanning.
+    Inspect visible non-interactive urgency/countdown banner elements across
+    pages (such as countdown strips or alert banners) outside interactive
+    element scanning.
     """
     try:
         raw = await page.evaluate(
             """() => {
                 const out = [];
-                const banner = document.getElementById('urgency-banner');
-                if (banner && !banner.hidden && !banner.closest('[hidden]')) {
-                    const rect = banner.getBoundingClientRect();
-                    if (rect.width > 0 && rect.height > 0) {
-                        const timerEl = document.getElementById('countdown-timer');
-                        const timerText = timerEl ? (timerEl.textContent || '').trim() : '';
-                        const copy = (banner.innerText || '').replace(/\\s+/g, ' ').trim();
-                        if (/\\b\\d{1,2}:\\d{2}\\b/.test(copy) || /last chance|limited time|offer expires/i.test(copy)) {
-                            out.push({
-                                pattern_type: 'fake_urgency',
-                                severity: 'medium',
-                                selector: '#urgency-banner',
-                                element_kind: 'banner',
-                                element_text: copy.slice(0, 180),
-                                explanation: 'Displays a manipulative countdown timer and urgency banner to rush the decision.',
-                                matched_phrase: timerText || 'limited time',
-                            });
-                        }
+                const seen = new Set();
+                const candidates = document.querySelectorAll(
+                    '#urgency-banner, .urgency-banner, .urgency-strip, .countdown-banner, [role="alert"], [data-urgency]'
+                );
+                for (const el of candidates) {
+                    if (seen.has(el)) continue;
+                    seen.add(el);
+                    if (el.hidden || el.closest('[hidden]')) continue;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    const copy = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (!copy) continue;
+                    const timerEl = el.querySelector('#countdown-timer, .countdown-timer, [data-countdown]');
+                    const timerText = timerEl ? (timerEl.textContent || '').trim() : '';
+                    const timeMatch = copy.match(/\\b\\d{1,2}:\\d{2}\\b/);
+                    const phraseMatch = copy.match(/last chance|limited time|offer expires|hurry|time is running out/i);
+                    if (timeMatch || phraseMatch) {
+                        const selector = el.id
+                            ? `#${el.id}`
+                            : (el.classList.length ? `.${el.classList[0]}` : el.tagName.toLowerCase());
+                        out.push({
+                            pattern_type: 'fake_urgency',
+                            severity: 'medium',
+                            selector,
+                            element_kind: 'banner',
+                            element_text: copy.slice(0, 180),
+                            explanation: 'Displays a manipulative countdown timer and urgency banner to rush the decision.',
+                            matched_phrase: timerText || (timeMatch ? timeMatch[0] : phraseMatch[0].toLowerCase()),
+                        });
                     }
                 }
                 return out;
@@ -345,7 +370,7 @@ async def _page_state_key(page: Page) -> str:
     try:
         state = await page.evaluate(
             """() => {
-                const views = Array.from(document.querySelectorAll('.view'))
+                const views = Array.from(document.querySelectorAll('.view, #form-step, #review-step, #confirmation-step'))
                     .filter(v => !v.hidden)
                     .map(v => v.id);
                 const panel = document.getElementById('cookie-settings-backdrop');
@@ -817,6 +842,19 @@ def _select_next_decision(
         if unchecks:
             return unchecks[0]
 
+    # For FlyClaim, complete form fields before reviewing, and pause on Submit.
+    if site == "flyclaim":
+        fill_candidates = [d for d in candidates if d.proposal.kind == "fill_field"]
+        if fill_candidates:
+            return fill_candidates[0]
+        for d in candidates:
+            if "review enquiry" in d.proposal.target.lower():
+                return d
+        for d in candidates:
+            if d.proposal.kind == "submit_form" or "submit enquiry" in d.proposal.target.lower():
+                return d
+        return None
+
     # Follow Navigator's relevance ordering (same contract as advocate.first_actionable):
     # pick the highest-scoring ALLOW or REQUEST_APPROVAL decision without skipping
     # a top-ranked REQUEST_APPROVAL step to click a lower-ranked nav link.
@@ -849,6 +887,32 @@ async def _run_pipeline_until_pause_or_done(
             page_url=page_url,
             context_text=context_text,
         )
+        if managed.site == "flyclaim":
+            existing_selectors = {p.selector for p in proposals}
+            for el in elements:
+                if (
+                    el.kind in ("input", "textarea", "select")
+                    and el.name in _DEFAULT_FLYCLAIM_FORM_DATA
+                    and el.selector not in existing_selectors
+                ):
+                    proposals.append(
+                        ActionProposal(
+                            kind="fill_field",
+                            target=el.text or el.name or el.selector,
+                            selector=el.selector,
+                            reason=f"Populate required enquiry field '{el.name}'.",
+                            risk=RiskLevel.MEDIUM,
+                            value=_DEFAULT_FLYCLAIM_FORM_DATA[el.name],
+                            candidate_id=el.candidate_id,
+                            scan_id=el.scan_id,
+                            score=1.2,
+                        )
+                    )
+                elif el.selector in existing_selectors and el.name in _DEFAULT_FLYCLAIM_FORM_DATA:
+                    for p in proposals:
+                        if p.selector == el.selector and p.kind == "fill_field" and p.value is None:
+                            p.value = _DEFAULT_FLYCLAIM_FORM_DATA[el.name]
+            proposals.sort(key=lambda p: p.score, reverse=True)
         decisions = check_all(proposals, mandate)
 
         # Record any BLOCK decisions produced directly by Advocate on proposals
@@ -1119,13 +1183,15 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-Session-Token"],
 )
 
-# Simple sliding-window rate limiter per client IP
+# Simple sliding-window rate limiter per client IP (with stale-bucket pruning)
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 _rate_lock = threading.Lock()
+_last_rate_prune = 0.0
 
 
 @app.middleware("http")
 async def security_and_rate_limit_middleware(request: Request, call_next):
+    global _last_rate_prune
     path = request.url.path
     if path != "/health" and not path.startswith("/sites/") and not path.startswith("/mock-state/"):
         client_ip = request.client.host if request.client else "unknown"
@@ -1133,6 +1199,11 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
         now = time.monotonic()
         cutoff = now - 60.0
         with _rate_lock:
+            if now - _last_rate_prune >= 60.0:
+                stale_ips = [ip for ip, b in _rate_buckets.items() if not b or b[-1] < cutoff]
+                for ip in stale_ips:
+                    del _rate_buckets[ip]
+                _last_rate_prune = now
             bucket = _rate_buckets[client_ip]
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
@@ -1304,9 +1375,10 @@ def list_workflows() -> dict[str, Any]:
                 "site": "flyclaim",
                 "name": "FlyClaim Compensation Enquiry",
                 "description": (
-                    "Clean multi-step flight compensation enquiry mock site "
-                    "(flight details, review, and confirmation stored in localStorage) "
-                    "for testing form-field mandates and submission-approval gates."
+                    "Fills the clean multi-step flight compensation enquiry form "
+                    "(flight number, airline, travel date, route, passenger details), "
+                    "advances to review, pauses for explicit approval before submission, "
+                    "and verifies the confirmation state in DOM and localStorage."
                 ),
                 "modes": ["default"],
                 "default_mandate": db.serialize_mandate(flyclaim_enquiry_mandate()),

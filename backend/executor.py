@@ -195,6 +195,51 @@ def _lookup_candidate(scan_id: str, candidate_id: str) -> PageElement:
 # Re-validation helpers
 # ---------------------------------------------------------------------------
 
+_ACCESSIBLE_NAME_JS = r"""
+el => {
+  const collapse = (s) => (s || "").replace(/\s+/g, " ").trim();
+  const ariaLabel = collapse(el.getAttribute && el.getAttribute("aria-label"));
+  if (ariaLabel) return { name: ariaLabel };
+  const labelledBy = collapse(el.getAttribute && el.getAttribute("aria-labelledby"));
+  if (labelledBy) {
+    const parts = [];
+    for (const id of labelledBy.split(" ")) {
+      const ref = document.getElementById(id);
+      if (ref) {
+        const t = collapse(ref.innerText || ref.textContent);
+        if (t) parts.push(t);
+      }
+    }
+    if (parts.length) return { name: collapse(parts.join(" ")) };
+  }
+  const tag = (el.tagName || "").toLowerCase();
+  if (tag === "button" || tag === "a") {
+    return { name: collapse(el.innerText || el.textContent || (el.getAttribute && el.getAttribute("title"))) };
+  }
+  if (el.labels && el.labels.length > 0) {
+    const parts = [];
+    for (const lbl of el.labels) {
+      const t = collapse(lbl.innerText || lbl.textContent);
+      if (t) parts.push(t);
+    }
+    if (parts.length) return { name: collapse(parts.join(" ")) };
+  }
+  if (el.closest) {
+    const parentLabel = el.closest("label");
+    if (parentLabel) {
+      const t = collapse(parentLabel.innerText || parentLabel.textContent);
+      if (t) return { name: t };
+    }
+  }
+  if (tag === "input" || tag === "textarea") {
+    const ph = collapse(el.getAttribute && el.getAttribute("placeholder"));
+    if (ph) return { name: ph };
+  }
+  return { name: collapse(el.getAttribute && el.getAttribute("title")) };
+}
+"""
+
+
 def _validate_candidate(proposal, page) -> None:
     """
     Confirm the live page element still matches the registered candidate.
@@ -238,10 +283,18 @@ def _validate_candidate(proposal, page) -> None:
 
     registered_text = " ".join(registered.text.split()).lower()
     if registered_text:
-        try:
-            live_text = " ".join((locator.inner_text() or "").split()).lower()
-        except Exception:
-            live_text = ""
+        if registered.kind in ("select", "input", "textarea", "checkbox"):
+            try:
+                raw_live = locator.evaluate(_ACCESSIBLE_NAME_JS)
+                name_val = raw_live.get("name") if isinstance(raw_live, dict) else None
+                live_text = " ".join(name_val.split()).lower() if isinstance(name_val, str) else ""
+            except Exception:
+                live_text = ""
+        else:
+            try:
+                live_text = " ".join((locator.inner_text() or "").split()).lower()
+            except Exception:
+                live_text = ""
         if live_text and live_text != registered_text:
             raise StaleElementError(
                 f"Element {sel!r} accessible name changed: "
@@ -552,10 +605,18 @@ async def _validate_candidate_async(proposal, page) -> None:
 
     registered_text = " ".join(registered.text.split()).lower()
     if registered_text:
-        try:
-            live_text = " ".join((await locator.inner_text() or "").split()).lower()
-        except Exception:
-            live_text = ""
+        if registered.kind in ("select", "input", "textarea", "checkbox"):
+            try:
+                raw_live = await locator.evaluate(_ACCESSIBLE_NAME_JS)
+                name_val = raw_live.get("name") if isinstance(raw_live, dict) else None
+                live_text = " ".join(name_val.split()).lower() if isinstance(name_val, str) else ""
+            except Exception:
+                live_text = ""
+        else:
+            try:
+                live_text = " ".join((await locator.inner_text() or "").split()).lower()
+            except Exception:
+                live_text = ""
         if live_text and live_text != registered_text:
             raise StaleElementError(
                 f"Element {sel!r} accessible name changed: "
