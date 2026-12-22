@@ -10,6 +10,9 @@
       if (raw && /^https?:\/\//i.test(raw)) {
         return raw.replace(/\/+$/, "");
       }
+      if (typeof window.__VETO_API_BASE__ === "string" && /^https?:\/\//i.test(window.__VETO_API_BASE__)) {
+        return window.__VETO_API_BASE__.replace(/\/+$/, "");
+      }
     } catch (_err) {
       // Ignore URL parsing errors
     }
@@ -52,22 +55,29 @@
     }
   }
 
-  function syncRemoteState(url, body) {
-    try {
-      const init = {
-        method: "POST",
-        keepalive: true,
-      };
-      if (body !== undefined) {
-        init.headers = { "Content-Type": "application/json" };
-        init.body = JSON.stringify(body);
-      }
-      const promise = window.fetch(url, init).catch(() => {});
-      window.__VETO_SYNC_PROMISE__ = promise;
-      return promise;
-    } catch (_err) {
-      return Promise.resolve();
+  async function syncRemoteState(url, body) {
+    const init = {
+      method: "POST",
+      keepalive: true,
+    };
+    if (body !== undefined) {
+      init.headers = { "Content-Type": "application/json" };
+      init.body = JSON.stringify(body);
     }
+    const promise = (async () => {
+      try {
+        const res = await window.fetch(url, init);
+        if (!res.ok) {
+          return { ok: false, status: res.status };
+        }
+        const data = await res.json();
+        return { ok: true, state: data?.state };
+      } catch (_err) {
+        return { ok: window.location.protocol === "file:", offline: true };
+      }
+    })();
+    window.__VETO_SYNC_PROMISE__ = promise;
+    return promise;
   }
 
   function saveState(record, { syncRemote = true } = {}) {
@@ -356,8 +366,13 @@
     updateHeaderStatus("submitted");
   }
 
-  function resetDemo() {
-    clearState();
+  async function resetDemo() {
+    const syncRes = await syncRemoteState(`${MOCK_STATE_URL}/reset`);
+    if (!syncRes.ok) {
+      showToast("Could not reset FlyClaim state on backend. Please retry.");
+      return;
+    }
+    clearState({ syncRemote: false });
     const form = document.getElementById("enquiry-form");
     if (form) form.reset();
     clearAllErrors();
@@ -400,7 +415,7 @@
     }
 
     if (form) {
-      form.addEventListener("submit", (event) => {
+      form.addEventListener("submit", async (event) => {
         event.preventDefault();
         if (submittedState && submittedState.status === "submitted") {
           showConfirmationStep(submittedState);
@@ -417,9 +432,15 @@
           submittedAt: new Date().toISOString(),
           enquiry: values,
         };
-        saveState(record);
-        showConfirmationStep(record);
-        showToast(`Enquiry submitted locally (Ref: ${record.referenceId}).`);
+        const syncRes = await syncRemoteState(MOCK_STATE_URL, { state: record });
+        if (!syncRes.ok) {
+          showToast("Could not confirm enquiry with backend. Please retry.");
+          return;
+        }
+        const confirmed = syncRes.state || record;
+        saveState(confirmed, { syncRemote: false });
+        showConfirmationStep(confirmed);
+        showToast(`Enquiry submitted (Ref: ${confirmed.referenceId}).`);
       });
     }
 

@@ -10,6 +10,9 @@
       if (raw && /^https?:\/\//i.test(raw)) {
         return raw.replace(/\/+$/, "");
       }
+      if (typeof window.__VETO_API_BASE__ === "string" && /^https?:\/\//i.test(window.__VETO_API_BASE__)) {
+        return window.__VETO_API_BASE__.replace(/\/+$/, "");
+      }
     } catch (_err) {
       // Ignore URL parsing errors
     }
@@ -53,22 +56,29 @@
     }
   }
 
-  function syncRemoteState(url, body) {
-    try {
-      const init = {
-        method: "POST",
-        keepalive: true,
-      };
-      if (body !== undefined) {
-        init.headers = { "Content-Type": "application/json" };
-        init.body = JSON.stringify(body);
-      }
-      const promise = window.fetch(url, init).catch(() => {});
-      window.__VETO_SYNC_PROMISE__ = promise;
-      return promise;
-    } catch (_err) {
-      return Promise.resolve();
+  async function syncRemoteState(url, body) {
+    const init = {
+      method: "POST",
+      keepalive: true,
+    };
+    if (body !== undefined) {
+      init.headers = { "Content-Type": "application/json" };
+      init.body = JSON.stringify(body);
     }
+    const promise = (async () => {
+      try {
+        const res = await window.fetch(url, init);
+        if (!res.ok) {
+          return { ok: false, status: res.status };
+        }
+        const data = await res.json();
+        return { ok: true, state: data?.state };
+      } catch (_err) {
+        return { ok: window.location.protocol === "file:", offline: true };
+      }
+    })();
+    window.__VETO_SYNC_PROMISE__ = promise;
+    return promise;
   }
 
   function saveConsent(decision, categories, { syncRemote = true } = {}) {
@@ -291,29 +301,47 @@
     const resetBtn = document.getElementById("reset-consent-btn");
 
     if (acceptAllBtn) {
-      acceptAllBtn.addEventListener("click", () => {
-        const record = saveConsent("accepted_all", {
-          necessary: true,
-          analytics: true,
-          marketing: true,
-          personalisation: true,
-        });
+      acceptAllBtn.addEventListener("click", async () => {
+        const record = saveConsent(
+          "accepted_all",
+          {
+            necessary: true,
+            analytics: true,
+            marketing: true,
+            personalisation: true,
+          },
+          { syncRemote: false }
+        );
+        const syncRes = await syncRemoteState(MOCK_STATE_URL, { state: record });
+        if (!syncRes.ok) {
+          showToast("Could not confirm consent with backend. Please retry.");
+          return;
+        }
         closeSettings();
-        renderUI(record);
+        renderUI(syncRes.state || record);
         showToast("Saved: All cookies accepted.");
       });
     }
 
     if (rejectOptionalBtn) {
-      rejectOptionalBtn.addEventListener("click", () => {
-        const record = saveConsent("rejected_optional", {
-          necessary: true,
-          analytics: false,
-          marketing: false,
-          personalisation: false,
-        });
+      rejectOptionalBtn.addEventListener("click", async () => {
+        const record = saveConsent(
+          "rejected_optional",
+          {
+            necessary: true,
+            analytics: false,
+            marketing: false,
+            personalisation: false,
+          },
+          { syncRemote: false }
+        );
+        const syncRes = await syncRemoteState(MOCK_STATE_URL, { state: record });
+        if (!syncRes.ok) {
+          showToast("Could not confirm consent with backend. Please retry.");
+          return;
+        }
         closeSettings();
-        renderUI(record);
+        renderUI(syncRes.state || record);
         showToast("Saved: Optional cookies rejected.");
       });
     }
@@ -327,18 +355,28 @@
     }
 
     if (savePreferencesBtn) {
-      savePreferencesBtn.addEventListener("click", () => {
+      savePreferencesBtn.addEventListener("click", async () => {
         const categories = readCheckboxes();
-        const record = saveConsent(inferDecision(categories), categories);
+        const record = saveConsent(inferDecision(categories), categories, { syncRemote: false });
+        const syncRes = await syncRemoteState(MOCK_STATE_URL, { state: record });
+        if (!syncRes.ok) {
+          showToast("Could not confirm preferences with backend. Please retry.");
+          return;
+        }
         closeSettings();
-        renderUI(record);
+        renderUI(syncRes.state || record);
         showToast("Saved: Cookie preferences updated.");
       });
     }
 
     if (resetBtn) {
-      resetBtn.addEventListener("click", () => {
-        clearConsent();
+      resetBtn.addEventListener("click", async () => {
+        const syncRes = await syncRemoteState(`${MOCK_STATE_URL}/reset`);
+        if (!syncRes.ok) {
+          showToast("Could not reset consent on backend. Please retry.");
+          return;
+        }
+        clearConsent({ syncRemote: false });
         closeSettings();
         renderUI(null);
         showToast("Consent reset. Optional cookies are pre-selected again.");

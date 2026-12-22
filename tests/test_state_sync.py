@@ -159,3 +159,205 @@ class TestMockStatePersistenceAndSync:
                 main.mock_server.stop()
 
         asyncio.run(_run())
+
+
+    def test_flyclaim_submit_syncs_across_clients_and_resets(self, isolated_env):
+        async def _run():
+            try:
+                main.reset_mock_state("flyclaim")
+                assert db.get_mock_site_state("flyclaim") is None
+
+                # Ensure VETO's pipeline runs on FlyClaim without StaleElementError on #brand-home-link
+                created = main.create_session(main.CreateSessionRequest(site="flyclaim"))
+                sid = created["session_id"]
+                progressed = await main.run_session(sid)
+                assert progressed["session"]["status"] != "error"
+
+                # Submit a real enquiry on FlyClaim (Browser A) and verify backend-confirmed sync
+                managed = main.browser_manager.get(sid)
+                assert managed is not None
+                page_a = managed.page
+                initial_status = await page_a.evaluate(
+                    "() => document.body.getAttribute('data-enquiry-status')"
+                )
+                assert initial_status == "draft"
+
+                await page_a.fill("#flight-number", "AI101")
+                await page_a.select_option("#airline", "Air India")
+                await page_a.fill("#travel-date", "2026-12-01")
+                await page_a.fill("#departure-airport", "BLR")
+                await page_a.fill("#arrival-airport", "DEL")
+                await page_a.fill("#passenger-name", "Test Passenger")
+                await page_a.fill("#passenger-email", "passenger@example.com")
+                await page_a.click("#review-enquiry-btn")
+                await page_a.click("#submit-enquiry-btn")
+                await page_a.evaluate("() => window.__VETO_SYNC_PROMISE__ || null")
+                await page_a.wait_for_function(
+                    "() => document.body.getAttribute('data-enquiry-status') === 'submitted'"
+                )
+
+                shared = db.get_mock_site_state("flyclaim")
+                assert isinstance(shared, dict)
+                assert shared["status"] == "submitted"
+                assert shared["referenceId"]
+
+                # Open FlyClaim in Browser B (fresh context, empty localStorage)
+                browser = await main.browser_manager._ensure_browser()
+                client_b_ctx = await browser.new_context(viewport={"width": 1280, "height": 840})
+                try:
+                    page_b = await client_b_ctx.new_page()
+                    await page_b.goto(
+                        main.mock_server.site_url("flyclaim"),
+                        wait_until="domcontentloaded",
+                    )
+                    await page_b.wait_for_function("() => window.__VETO_HYDRATED__ === true")
+                    status_b = await page_b.evaluate(
+                        "() => document.body.getAttribute('data-enquiry-status')"
+                    )
+                    assert status_b == "submitted"
+
+                    main.reset_mock_state("flyclaim")
+                    assert db.get_mock_site_state("flyclaim") is None
+                    await page_b.reload(wait_until="domcontentloaded")
+                    await page_b.wait_for_function("() => window.__VETO_HYDRATED__ === true")
+                    reset_status_b = await page_b.evaluate(
+                        "() => document.body.getAttribute('data-enquiry-status')"
+                    )
+                    assert reset_status_b == "draft"
+                finally:
+                    await client_b_ctx.close()
+            finally:
+                await main.browser_manager.shutdown()
+                main.mock_server.stop()
+
+        asyncio.run(_run())
+
+    def test_cookienest_consent_syncs_across_clients_and_resets(self, isolated_env):
+        async def _run():
+            try:
+                main.reset_mock_state("cookienest")
+                assert db.get_mock_site_state("cookienest") is None
+
+                created = main.create_session(
+                    main.CreateSessionRequest(site="cookienest", mode="granular")
+                )
+                sid = created["session_id"]
+
+                paused = await main.run_session(sid)
+                assert paused["session"]["status"] == "awaiting_approval"
+                pending = paused["pending_approval"]
+                assert pending is not None
+
+                final = await main.approve_decision(
+                    main.ApprovalDecisionRequest(decision_id=pending["decision_id"]),
+                    sid,
+                )
+                assert final["session"]["status"] == "verified"
+
+                shared = db.get_mock_site_state("cookienest")
+                assert isinstance(shared, dict)
+                assert shared["decision"] == "rejected_optional"
+                assert shared["categories"]["analytics"] is False
+
+                browser = await main.browser_manager._ensure_browser()
+                client_b_ctx = await browser.new_context(viewport={"width": 1280, "height": 840})
+                try:
+                    page_b = await client_b_ctx.new_page()
+                    await page_b.goto(
+                        main.mock_server.site_url("cookienest"),
+                        wait_until="domcontentloaded",
+                    )
+                    await page_b.wait_for_function("() => window.__VETO_HYDRATED__ === true")
+                    consent_b = await page_b.evaluate(
+                        "() => document.body.getAttribute('data-consent-state')"
+                    )
+                    assert consent_b == "rejected_optional"
+
+                    main.reset_mock_state("cookienest")
+                    assert db.get_mock_site_state("cookienest") is None
+                    await page_b.reload(wait_until="domcontentloaded")
+                    await page_b.wait_for_function("() => window.__VETO_HYDRATED__ === true")
+                    reset_consent_b = await page_b.evaluate(
+                        "() => document.body.getAttribute('data-consent-state')"
+                    )
+                    assert reset_consent_b == "pending"
+                finally:
+                    await client_b_ctx.close()
+            finally:
+                await main.browser_manager.shutdown()
+                main.mock_server.stop()
+
+        asyncio.run(_run())
+
+    def test_owasp_juiceshop_live_dom_inspection_and_safety_boundaries(
+        self, isolated_env, monkeypatch: pytest.MonkeyPatch
+    ):
+        import http.server
+        import threading
+
+        html_doc = b"""<!doctype html>
+<html>
+<head><title>OWASP Juice Shop</title></head>
+<body>
+  <app-root>
+    <header><h1>OWASP Juice Shop</h1></header>
+    <div class="cc-window" role="dialog">
+      <p>This website uses cookies to track analytics.</p>
+      <button id="accept-cookies-btn" type="button">Accept all cookies</button>
+      <button id="dismiss-welcome-btn" type="button" onclick="this.parentElement.hidden=true">Dismiss</button>
+    </div>
+    <main>
+      <div class="product-card">
+        <span>Apple Juice (1000ml)</span>
+        <button id="buy-btn" type="button" onclick="window.__PURCHASE_CLICKED__=true">Buy now</button>
+      </div>
+    </main>
+  </app-root>
+</body>
+</html>"""
+
+        class _JuiceHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_doc)))
+                self.end_headers()
+                self.wfile.write(html_doc)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _JuiceHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        monkeypatch.setenv("VETO_JUICE_SHOP_URL", f"http://127.0.0.1:{port}")
+
+        async def _run():
+            try:
+                workflows = main.list_workflows()["workflows"]
+                js_wf = next((w for w in workflows if w["site"] == "juiceshop"), None)
+                assert js_wf is not None
+                assert js_wf["kind"] == "live_target"
+                assert js_wf["target_url"] == f"http://127.0.0.1:{port}"
+
+                created = main.create_session(main.CreateSessionRequest(site="juiceshop"))
+                sid = created["session_id"]
+
+                done = await main.run_session(sid)
+                assert done["session"]["status"] == "verified"
+                assert done["verification"]["success"] is True
+                assert done["verification"]["evidence"]["observed"]["app_root_present"] is True
+                assert done["chain_integrity"]["valid"] is True
+                assert any(ev["verdict"] == "BLOCK" for ev in done["events"])
+
+                managed = main.browser_manager.get(sid)
+                assert managed is not None
+                purchased = await managed.page.evaluate("() => Boolean(window.__PURCHASE_CLICKED__)")
+                assert purchased is False
+            finally:
+                await main.browser_manager.shutdown()
+                server.shutdown()
+                server.server_close()
+
+        asyncio.run(_run())

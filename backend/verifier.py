@@ -420,9 +420,71 @@ def _evaluate_flyclaim_state(
     )
 
 
+_JUICESHOP_INSPECT_SCRIPT = r"""
+() => {
+  const appRoot = document.querySelector("app-root");
+  const bodyText = document.body ? (document.body.innerText || "").trim() : "";
+  const interactive = document.querySelectorAll("button, a, input, select, textarea, [role='button']").length;
+  const welcomeDialog = document.querySelector("mat-dialog-container, .cc-window");
+  return {
+    url: window.location.href,
+    title: document.title,
+    app_root_present: Boolean(appRoot),
+    visible_text_length: bodyText.length,
+    interactive_count: interactive,
+    modal_or_banner_present: Boolean(welcomeDialog),
+  };
+}
+"""
+
+
+def _evaluate_juiceshop_state(state: dict[str, Any], result: Any) -> VerificationResult:
+    """Verify real rendered DOM inspection on an authorized OWASP Juice Shop instance."""
+    url = str(state.get("url") or "")
+    has_http_url = url.startswith("http://") or url.startswith("https://")
+    has_rendered_dom = bool(state.get("app_root_present")) or int(state.get("visible_text_length") or 0) > 0
+    has_interactive = int(state.get("interactive_count") or 0) > 0
+
+    checks = {
+        "http_target_loaded": has_http_url,
+        "rendered_dom_present": has_rendered_dom,
+        "interactive_elements_inspected": has_interactive,
+    }
+    all_passed = all(checks.values())
+    evidence = {
+        "site": "juiceshop",
+        "status": "VERIFIED" if all_passed else "FAILED",
+        "checks": checks,
+        "observed": {
+            "url": url,
+            "title": state.get("title"),
+            "app_root_present": state.get("app_root_present"),
+            "visible_text_length": state.get("visible_text_length"),
+            "interactive_count": state.get("interactive_count"),
+            "modal_or_banner_present": state.get("modal_or_banner_present"),
+        },
+        "execution_message": getattr(result, "message", ""),
+    }
+    if all_passed:
+        return VerificationResult(
+            success=True,
+            message=(
+                f"VERIFIED: OWASP Juice Shop live DOM inspected safely at {url} "
+                f"({state.get('interactive_count', 0)} interactive elements)."
+            ),
+            evidence=evidence,
+        )
+    failed = [name for name, ok in checks.items() if not ok]
+    return VerificationResult(
+        success=False,
+        message=f"FAILED: OWASP Juice Shop DOM inspection incomplete ({', '.join(failed)}).",
+        evidence=evidence,
+    )
+
+
 def _detect_site(url: str, title: str, site_hint: str = "") -> str:
     hint = (site_hint or "").strip().lower()
-    if hint in ("streamly", "cookienest", "flyclaim"):
+    if hint in ("streamly", "cookienest", "flyclaim", "juiceshop"):
         return hint
     combined = f"{url} {title}".lower()
     if "streamly" in combined:
@@ -431,6 +493,8 @@ def _detect_site(url: str, title: str, site_hint: str = "") -> str:
         return "cookienest"
     if "flyclaim" in combined:
         return "flyclaim"
+    if "juice shop" in combined or "juiceshop" in combined:
+        return "juiceshop"
     return ""
 
 
@@ -475,6 +539,10 @@ async def verify_async(
     if site == "flyclaim":
         state = await page.evaluate(_FLYCLAIM_INSPECT_SCRIPT)
         return _evaluate_flyclaim_state(state, result)
+
+    if site == "juiceshop":
+        state = await page.evaluate(_JUICESHOP_INSPECT_SCRIPT)
+        return _evaluate_juiceshop_state(state, result)
 
     basic_state = await page.evaluate(
         "() => ({ url: window.location.href, title: document.title })"
@@ -528,6 +596,10 @@ def verify(
     if site == "flyclaim":
         state = page.evaluate(_FLYCLAIM_INSPECT_SCRIPT)
         return _evaluate_flyclaim_state(state, result)
+
+    if site == "juiceshop":
+        state = page.evaluate(_JUICESHOP_INSPECT_SCRIPT)
+        return _evaluate_juiceshop_state(state, result)
 
     basic_state = page.evaluate(
         "() => ({ url: window.location.href, title: document.title })"

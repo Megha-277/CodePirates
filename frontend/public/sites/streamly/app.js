@@ -11,6 +11,9 @@
       if (raw && /^https?:\/\//i.test(raw)) {
         return raw.replace(/\/+$/, "");
       }
+      if (typeof window.__VETO_API_BASE__ === "string" && /^https?:\/\//i.test(window.__VETO_API_BASE__)) {
+        return window.__VETO_API_BASE__.replace(/\/+$/, "");
+      }
     } catch (_err) {
       // Ignore URL parsing errors
     }
@@ -73,23 +76,30 @@
     }
   }
 
-  function syncRemoteState(url, body) {
-    try {
-      const init = {
-        method: "POST",
-        keepalive: true,
-      };
-      if (body !== undefined) {
-        init.headers = { "Content-Type": "application/json" };
-        init.body = JSON.stringify(body);
-      }
-      const promise = window.fetch(url, init).catch(() => {});
-      window.__VETO_SYNC_PROMISE__ = promise;
-      return promise;
-    } catch (_err) {
-      // Ignore network errors in offline/file-only mode
-      return Promise.resolve();
+  async function syncRemoteState(url, body) {
+    const init = {
+      method: "POST",
+      keepalive: true,
+    };
+    if (body !== undefined) {
+      init.headers = { "Content-Type": "application/json" };
+      init.body = JSON.stringify(body);
     }
+    const promise = (async () => {
+      try {
+        const res = await window.fetch(url, init);
+        if (!res.ok) {
+          return { ok: false, status: res.status };
+        }
+        const data = await res.json();
+        return { ok: true, state: data?.state };
+      } catch (_err) {
+        // Allow local fallback only when running standalone without a backend
+        return { ok: window.location.protocol === "file:", offline: true };
+      }
+    })();
+    window.__VETO_SYNC_PROMISE__ = promise;
+    return promise;
   }
 
   function saveState(nextState, { syncRemote = true } = {}) {
@@ -437,13 +447,19 @@
     // Final confirmation button — the ONLY action that cancels the subscription
     const confirmCancellationBtn = document.getElementById("confirm-cancellation-btn");
     if (confirmCancellationBtn) {
-      confirmCancellationBtn.addEventListener("click", () => {
+      confirmCancellationBtn.addEventListener("click", async () => {
         if (state.status === "Cancelled") return;
-        saveState({
+        const nextState = {
           status: "Cancelled",
           cancelledAt: new Date().toISOString(),
           confirmationId: generateConfirmationId(),
-        });
+        };
+        const syncRes = await syncRemoteState(MOCK_STATE_URL, { state: nextState });
+        if (!syncRes.ok) {
+          showToast("Could not confirm cancellation with backend. Please retry.");
+          return;
+        }
+        saveState(syncRes.state || nextState, { syncRemote: false });
         clearToast();
         showView("confirm");
       });
@@ -452,9 +468,13 @@
     // Reset demo button for re-running hackathon demos
     const resetDemoBtn = document.getElementById("reset-demo-btn");
     if (resetDemoBtn) {
-      resetDemoBtn.addEventListener("click", () => {
-        saveState({ ...DEFAULT_STATE }, { syncRemote: false });
-        syncRemoteState(`${MOCK_STATE_URL}/reset`);
+      resetDemoBtn.addEventListener("click", async () => {
+        const syncRes = await syncRemoteState(`${MOCK_STATE_URL}/reset`);
+        if (!syncRes.ok) {
+          showToast("Could not reset Streamly state on backend. Please retry.");
+          return;
+        }
+        saveState(syncRes.state || { ...DEFAULT_STATE }, { syncRemote: false });
         clearToast();
         showView("home");
         showToast("Demo reset: Streamly subscription is Active again.");

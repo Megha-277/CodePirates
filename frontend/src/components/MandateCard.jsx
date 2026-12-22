@@ -42,7 +42,10 @@ function formatActionLabel(action) {
   return ACTION_LABELS[action] || action.replace(/_/g, ' ');
 }
 
-function summarizeMockState(site, mockState) {
+function summarizeMockState(site, mockState, workflow) {
+  if (workflow?.kind === 'live_target' || site === 'juiceshop') {
+    return 'Live Target';
+  }
   if (site === 'streamly') {
     return mockState?.status === 'Cancelled' ? 'Cancelled' : 'Active';
   }
@@ -123,7 +126,8 @@ export default function MandateCard({
           forbiddenSet.has(a) ||
           (selectedSite === 'streamly' && ['click', 'navigate', 'read', 'scroll', 'submit_cancellation'].includes(a)) ||
           (selectedSite === 'cookienest' && ['click', 'navigate', 'read', 'check', 'uncheck', 'submit_form', 'accept_all_cookies'].includes(a)) ||
-          (selectedSite === 'flyclaim' && ['click', 'navigate', 'read', 'fill_field', 'submit_form'].includes(a))
+          (selectedSite === 'flyclaim' && ['click', 'navigate', 'read', 'fill_field', 'submit_form'].includes(a)) ||
+          (selectedSite === 'juiceshop' && ['click', 'navigate', 'read', 'scroll', 'submit_form'].includes(a))
       ),
     ])
   ).filter((a) => !mandatorySet.has(a));
@@ -190,13 +194,15 @@ export default function MandateCard({
           <div>
             <div className="veto-label mb-2">1. Choose a Demo Website</div>
             <div
-              className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5"
               role="tablist"
-              aria-label="Target mock workflow"
+              aria-label="Target workflow"
             >
               {workflows.map((wf) => {
                 const isSelected = wf.site === selectedSite;
-                const siteStatus = summarizeMockState(wf.site, mockStates?.[wf.site]);
+                const isLiveTarget = wf.kind === 'live_target' || wf.site === 'juiceshop';
+                const siteStatus = summarizeMockState(wf.site, mockStates?.[wf.site], wf);
+                const openHref = isLiveTarget ? wf.target_url : getMockSiteUrl(wf.site);
                 return (
                   <div
                     key={wf.site}
@@ -236,23 +242,27 @@ export default function MandateCard({
                         {siteStatus}
                       </span>
                       <div className="flex items-center gap-2.5 shrink-0">
-                        <a
-                          href={getMockSiteUrl(wf.site)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-limeaccent hover:underline font-medium"
-                        >
-                          Open ↗
-                        </a>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => onResetMockSite(wf.site)}
-                          className="text-mutedtext hover:text-warmwhite underline cursor-pointer disabled:opacity-40"
-                          title={`Reset ${wf.site} back to initial demo state`}
-                        >
-                          Reset
-                        </button>
+                        {openHref && (
+                          <a
+                            href={openHref}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-limeaccent hover:underline font-medium"
+                          >
+                            Open ↗
+                          </a>
+                        )}
+                        {!isLiveTarget && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => onResetMockSite(wf.site)}
+                            className="text-mutedtext hover:text-warmwhite underline cursor-pointer disabled:opacity-40"
+                            title={`Reset ${wf.site} back to initial demo state`}
+                          >
+                            Reset
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
